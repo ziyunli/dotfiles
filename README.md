@@ -80,6 +80,12 @@ Personal Apple device `.zprofile` files should source `~/.zprofile.macos`. Devic
 
 Bento's `devices/bento/.shellrc.d/000_environment.zsh` loads `~/.shellenv.d/*.sh` and `*.zsh` in lexical order before the interactive NVM and pyenv hooks, for remotes whose `~/.zshrc` only loads `~/.shellrc.d`. `./install.sh bento` links that hook; keep `~/.zshrc` machine-local and do not duplicate the environment loader there.
 
+### Tailscale CLI on the Mac mini
+
+`./install.sh Ziyuns-Mac-mini` links the App Store Tailscale CLI launcher into
+`~/.local/bin/tailscale`. It uses the installed app in `/Applications`; no alias
+or additional PATH entry is needed.
+
 ## Recipes
 
 ### Install dotfiles on a new system
