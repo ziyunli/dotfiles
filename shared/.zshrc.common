@@ -135,6 +135,7 @@ alias vim='nvim'
 alias tm='tmux new-session -A -s main'
 alias zshconfig="vim ~/.zshrc"
 alias brewski='bubu; brew doctor'
+alias gcbm='git checkout refs/heads/master -b'
 
 # https://remysharp.com/2018/08/23/cli-improved
 # CLI improvements (conditionally defined based on tool availability)
