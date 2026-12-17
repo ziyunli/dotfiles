@@ -526,3 +526,35 @@ skillshare mcp check safari-mcp --live   # expects 17 tools
 On `Ziyuns-M5-MBP` the definition is already in the tracked skillshare config, so after `./install.sh` only `skillshare sync mcp` is needed. Then reload running sessions: `/mcp reload` in omp, `/reload` in Pi. If the server was already added with `claude mcp add`, `skillshare mcp import safari-mcp --from claude --target ...` adopts it instead.
 
 The server runs locally and makes no network calls of its own, but page content, screenshots, and console logs it captures go to whichever agent and model you run. It has no access to personal Safari data such as AutoFill or other browser activity.
+
+### Multica MCP
+
+[Multica MCP](https://multica.ai/docs/multica-mcp) lets coding agents read project context and work with issues and docs. In your Multica workspace, open **Settings → Multica MCP** and copy the workspace-specific URL.
+
+Register it once with Skillshare. Replace the example URL with the one you copied, and omit `--target` flags for clients you don't use. `--global` makes the server available across projects for your user on this machine.
+
+```bash
+multica_url='https://api.multica.ai/w/<workspace-slug>/mcp'
+skillshare mcp add multica --global --url "$multica_url" \
+  --target claude --target codex --target omp --target pi \
+  --target opencode --target antigravity --target amp --target cursor \
+  --sync --no-tui
+skillshare mcp check multica --global
+```
+
+If `multica` is already defined in your Skillshare source, run `skillshare sync mcp --global` instead of adding it again. The check verifies configuration, not OAuth access.
+
+Authorize each client you use in the browser. Choose **Read-only** unless you want the client to make changes such as posting comments, creating issues, or editing docs; for those actions, choose **Read & write**. No API token is needed.
+
+| Client | First-time authorization |
+| ---- | ----- |
+| Claude Code | `/mcp` → `multica` → Authenticate |
+| Codex | `codex mcp login multica` |
+| Oh My Pi | `/mcp reload`, then `/mcp reauth multica` |
+| Pi | `pi mcp login multica`, then `/reload` in any open session |
+| OpenCode | `opencode mcp auth multica` |
+| Antigravity CLI | `/mcp` → `multica` → Authenticate |
+| Amp | Restart the Amp TUI and follow the browser prompt |
+| Cursor CLI | `cursor-agent mcp login multica` |
+
+After signing in, ask **“List my open Multica issues.”** This tests access without writing to the workspace.
