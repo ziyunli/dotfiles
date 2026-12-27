@@ -154,6 +154,37 @@ cd ~/.dotfiles
 ./install.sh
 ```
 
+### Bootstrap the Whatbox seedbox
+
+`devices/currant/` configures the [Whatbox](https://whatbox.ca) slot, named after its host (`currant.whatbox.ca`). There is no root or Homebrew, so everything installs under `$HOME`.
+
+Install FZF as described in [Dependencies](#dependencies), then Oh My Zsh, the Agkozak prompt (after Oh My Zsh, from the same section), and the remaining tools:
+
+```bash
+sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
+
+# git-delta provides the pager that shared/.gitconfig requires
+cargo install bat zoxide fd-find eza git-delta --locked
+
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+curl -fsSL https://claude.ai/install.sh | bash
+
+# https://whatbox.ca/wiki/youtube-dlp
+mkdir -p ~/bin
+curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o ~/bin/yt-dlp
+chmod +x ~/bin/yt-dlp
+```
+
+Create `~/.gitconfig.local` (see [User-Maintained Files](#user-maintained-files)). `install.sh` leaves an existing `~/.zshrc` alone, including the one Oh My Zsh generates, so move it aside first:
+
+```bash
+mv ~/.zshrc ~/.zshrc.pre-dotfiles
+cd ~/.dotfiles
+./install.sh
+```
+
+Open a new login shell and run `nvm install` from `~` to install the Node version in `~/.nvmrc`. See [Multica MCP](#multica-mcp) for the MCP server, and the [Whatbox wiki](https://whatbox.ca/wiki/Jellyfin) for Jellyfin hosting.
+
 ### Shell shortcuts for coding agents
 
 `freshen` updates the installed coding CLIs and runs Homebrew upgrades without asking for confirmation. Standalone `brew upgrade` keeps its usual behavior.
