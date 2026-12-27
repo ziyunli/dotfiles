@@ -1,0 +1,9 @@
+# ABOUTME: Whatbox seedbox (currant) interactive zsh configuration.
+# ABOUTME: Sources the shared config and adds machine-specific settings.
+
+source ~/.zshrc.common
+
+# NVM
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
+[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion

@@ -123,13 +123,36 @@ with_other_personal_devices() {
     temp_home="$(mktemp -d)"
     trap 'rm -rf "$temp_home"' RETURN
 
-    for device in Ziyuns-Mac-mini Ziyuns-MBP popos; do
+    for device in Ziyuns-Mac-mini Ziyuns-MBP popos currant; do
         mkdir -p "$temp_home/$device"
         HOME="$temp_home/$device" "$ROOT_DIR/install.sh" "$device" >/dev/null
         jq -e '.defaultProvider == "openai-codex" and .defaultModel == "gpt-6.2-sol" and .defaultThinkingLevel == "xhigh" and (.packages | index("npm:pi-subagents") != null)' "$temp_home/$device/.pi/agent/settings.json" >/dev/null ||
             fail "$device Pi install must select Sol while preserving shared settings"
         assert_file_contains "$temp_home/$device/.omp/agent/config.yml" 'default: openai-codex/gpt-6.2-sol:xhigh'
     done
+}
+
+# The Whatbox seedbox has no Homebrew and no root: every tool lives under $HOME,
+# so its login shell must put the user-level bin directories on PATH itself.
+with_whatbox_device() {
+    local temp_home login_path
+
+    temp_home="$(mktemp -d)"
+    trap 'rm -rf "$temp_home"' RETURN
+
+    HOME="$temp_home" "$ROOT_DIR/install.sh" currant >/dev/null
+    [[ "$(readlink "$temp_home/.zshrc.local")" == "$ROOT_DIR/devices/currant/.zshrc.local" ]] ||
+        fail "currant install did not link .zshrc.local"
+    [[ -f "$temp_home/.zshrc" && ! -L "$temp_home/.zshrc" ]] ||
+        fail "currant install did not seed a real local ~/.zshrc"
+    [[ "$(cat "$temp_home/.nvmrc")" == "lts/*" ]] ||
+        fail "currant install did not provide the default Node version"
+
+    # Sourcing twice covers nested login shells, such as tmux panes.
+    login_path="$(HOME="$temp_home" PATH=/usr/bin:/bin zsh -fc \
+        'source ~/.zprofile; source ~/.zprofile; print -r -- "$PATH"')"
+    [[ "$login_path" == "$temp_home/.cargo/bin:$temp_home/.local/bin:$temp_home/bin:/usr/bin:/bin" ]] ||
+        fail "currant login PATH is wrong: $login_path"
 }
 
 with_pi_default_precedence() {
@@ -457,6 +480,9 @@ assert_file_contains "$ROOT_DIR/devices/Ziyuns-MBP/.zshrc" '# MBP zsh configurat
 assert_file_contains "$ROOT_DIR/devices/Ziyuns-MBP/.zshrc" 'DEVICE_PLUGINS=(macos)'
 assert_file_contains "$ROOT_DIR/devices/Ziyuns-MBP/.zshrc" 'source ~/.zshrc.common'
 assert_file_contains "$ROOT_DIR/devices/Ziyuns-Mac-mini/.zprofile" 'source ~/.zprofile.macos'
+assert_file_contains "$ROOT_DIR/devices/currant/.zshrc.local" 'source ~/.zshrc.common'
+assert_file_contains "$ROOT_DIR/devices/currant/.zshrc.local" '$NVM_DIR/nvm.sh'
+assert_file_contains "$ROOT_DIR/README.md" '### Bootstrap the Whatbox seedbox'
 assert_file_contains "$ROOT_DIR/devices/insta-laptop/.zprofile" 'source ~/.zprofile.macos'
 assert_file_contains "$ROOT_DIR/devices/insta-laptop/.zprofile" 'source ~/.orbstack/shell/init.zsh 2>/dev/null || :'
 assert_file_contains "$ROOT_DIR/devices/insta-laptop/.zshrc.local" 'DEVICE_PLUGINS=(macos)'
@@ -617,6 +643,7 @@ assert_file_contains "$ROOT_DIR/devices/bento/.shellrc.d/005_oh-my-zshrc.zsh" 's
 
 with_fake_hostname
 with_other_personal_devices
+with_whatbox_device
 with_pi_default_precedence
 with_explicit_work_devices
 with_local_zshenv
