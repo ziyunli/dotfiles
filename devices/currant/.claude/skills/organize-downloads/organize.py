@@ -6,12 +6,16 @@ destination.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import re
 import socket
+import time
 import xmlrpc.client
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
@@ -20,6 +24,7 @@ SERIES_KINDS = ("anime", "shows")  # both number their titles with TMDB's series
 VIDEO_EXTENSIONS = frozenset(".mkv .mp4 .m4v .avi .mov .ts .m2ts .webm .wmv".split())
 # Everything a plan must either link or skip: video, subtitles and external audio.
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | frozenset(".ass .ssa .srt .vtt .sub .idx .sup .mka".split())
+BATCH_STATUSES = ("applying", "applied", "undone")
 
 
 class OrganizeError(Exception):
@@ -93,13 +98,31 @@ class Torrent:
     complete: bool
 
 
+@dataclass(frozen=True)
+class LinkRecord:
+    source: str  # the file itself, never a symlink to it
+    destination: str
+    inode: int
+
+
+@dataclass(frozen=True)
+class Batch:
+    """The record of one run of apply, which is what undo works from."""
+
+    id: str  # when it was applied; names the record's file
+    download: str
+    status: str  # one of BATCH_STATUSES
+    links: tuple[LinkRecord, ...]  # only those this run makes
+    created_dirs: tuple[str, ...]
+
+
 def clean_title(text: str) -> str:
     """The title as it can appear in a library file name."""
     return " ".join(re.sub(r'[<>:"/\\|?*]', " ", text).split())
 
 
 def _fields(value, where, required, optional=()) -> dict:
-    """A plan object, refused if a key is missing or unknown."""
+    """A JSON object, refused if a key is missing or unknown."""
     if not isinstance(value, dict):
         raise OrganizeError(f"{where} must be an object")
     for key in value:
@@ -112,7 +135,7 @@ def _fields(value, where, required, optional=()) -> dict:
 
 
 def _items(value, where) -> list[tuple[object, str]]:
-    """Each item of a plan list, paired with its name for error messages."""
+    """Each item of a JSON list, paired with its name for error messages."""
     if not isinstance(value, list):
         raise OrganizeError(f"{where} must be a list")
     return [(item, f"{where}[{index}]") for index, item in enumerate(value)]
@@ -391,6 +414,13 @@ def _source_problem(link: Link, download: Path) -> str | None:
     return None
 
 
+def _is_done(link: Link) -> bool:
+    """Whether the library already has this very file in its place."""
+    # A hardlink of the source is already done. A symlink to it is not.
+    return (os.path.lexists(link.destination)
+            and os.path.samestat(link.destination.lstat(), link.source.stat()))
+
+
 def _destination_problem(link: Link, library: Path) -> str | None:
     """What stops the file going to its place in the library, if anything."""
     kind = link.title.kind
@@ -405,14 +435,15 @@ def _destination_problem(link: Link, library: Path) -> str | None:
         folder = next(folder for folder in reversed(place.parents)
                       if not (library / folder).resolve().is_relative_to(root))
         return f"{folder} leads outside the {kind} library"
+    if _is_done(link):
+        return None
     if os.path.lexists(link.destination):
-        # A hardlink of the source is already done. A symlink to it is not.
-        if os.path.samestat(link.destination.lstat(), link.source.stat()):
-            return None
         return f"{kind}/{place} already exists and is a different file"
     if link.source.suffix.lower() in VIDEO_EXTENSIONS and _library_has_video(library, link):
         return f"the library already has a video for {kind}/{place}"
-    existing = next(folder for folder in link.destination.parents if folder.exists())
+    existing = next(folder for folder in link.destination.parents if os.path.lexists(folder))
+    if not existing.is_dir():
+        return f"{kind}/{existing.relative_to(library)} is not a folder"
     if link.source.stat().st_dev != existing.stat().st_dev:
         return f"the {kind} library is not on the same disk as the download"
     return None
@@ -468,3 +499,170 @@ def check_plan(plan: Plan, config: Config) -> list[str]:
             problems.append(f"{link.file.source} puts the same thing in the library twice")
     # One cause can stop several files, such as a season folder they all share.
     return list(dict.fromkeys(problems))
+
+
+def review_code(plan: Plan, links: list[Link]) -> str:
+    """A short code for a plan and what it would link, so only what was reviewed is applied."""
+    reviewed = [asdict(plan), [[str(link.source.resolve()), str(link.destination.resolve())]
+                               for link in links]]
+    return hashlib.sha256(json.dumps(reviewed).encode("ascii")).hexdigest()[:8]
+
+
+def _record_path(batch_id: str, config: Config) -> Path:
+    return config.state / "batches" / f"{batch_id}.json"
+
+
+def _new_batch_id(config: Config) -> str:
+    """The time now, with a number after it if another batch has the same second."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    batch_id, number = stamp, 1
+    while _record_path(batch_id, config).exists():
+        number += 1
+        batch_id = f"{stamp}-{number}"
+    return batch_id
+
+
+def _save_batch(batch: Batch, config: Config) -> None:
+    """Put a batch's record in place in one step, so a killed run cannot leave half of one."""
+    record = asdict(batch)
+    del record["id"]  # the file's name holds it
+    path = _record_path(batch.id, config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    draft = path.with_suffix(".tmp")
+    draft.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    os.replace(draft, path)
+
+
+def _link_record(value, where) -> LinkRecord:
+    fields = _fields(value, where, ("source", "destination", "inode"))
+    return LinkRecord(source=_text(fields["source"], f"{where}.source"),
+                      destination=_text(fields["destination"], f"{where}.destination"),
+                      inode=_number(fields["inode"], f"{where}.inode", 1))
+
+
+def _read_batch(path: Path) -> Batch:
+    try:
+        fields = _fields(json.loads(path.read_text(encoding="utf-8")), "record",
+                         ("download", "status", "links", "created_dirs"))
+        if fields["status"] not in BATCH_STATUSES:
+            raise OrganizeError(f"status must be one of {', '.join(BATCH_STATUSES)}")
+        return Batch(
+            id=path.stem,
+            download=_text(fields["download"], "download"),
+            status=fields["status"],
+            links=tuple(_link_record(item, name)
+                        for item, name in _items(fields["links"], "links")),
+            created_dirs=tuple(_text(item, name)
+                               for item, name in _items(fields["created_dirs"], "created_dirs")),
+        )
+    except (OSError, ValueError, OrganizeError) as error:
+        raise OrganizeError(f"cannot use the batch record {path}: {error}") from error
+
+
+def load_batches(config: Config) -> list[Batch]:
+    """Every batch on record, oldest first."""
+    batches = [_read_batch(path) for path in (config.state / "batches").glob("*.json")]
+    # An id is a time, then a number if that second was taken. Going by length
+    # within a second puts -2 before -10.
+    return sorted(batches, key=lambda batch: (batch.id[:15], len(batch.id), batch.id))
+
+
+@contextlib.contextmanager
+def _noting(made: list[Path], path: Path) -> Iterator[None]:
+    """Note a path before it is made, so that an interrupt cannot leave it unnoted."""
+    made.append(path)
+    try:
+        yield
+    except OSError:
+        made.pop()  # it was not made, so whatever is at the path is someone else's
+        raise
+
+
+def _remove_empty_folders(folders: Iterable[Path]) -> None:
+    """Remove these folders, deepest first, leaving any that hold something."""
+    # Backwards by path, every folder comes before the one that holds it.
+    for folder in sorted(folders, reverse=True):
+        if folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()):
+            folder.rmdir()
+
+
+def _record_of(link: Link) -> LinkRecord:
+    """The record of a link about to be made."""
+    # Linked from the resolved source, because whether a hardlink of a symlink
+    # follows it differs between versions and platforms.
+    source = link.source.resolve()
+    return LinkRecord(str(source), str(link.destination), source.stat().st_ino)
+
+
+def apply_plan(plan: Plan, config: Config, code: str) -> Batch:
+    """Apply a plan that is safe and as it was reviewed, making all of its links or none."""
+    links = plan_links(plan, config)
+    if code != review_code(plan, links):
+        raise OrganizeError("the plan or its files changed since it was reviewed; review it again")
+    problems = check_plan(plan, config)
+    if problems:
+        raise OrganizeError("; ".join(problems))
+
+    new = [link for link in links if not _is_done(link)]
+    records = tuple(_record_of(link) for link in new)
+    # In path order, a folder comes before the folders inside it.
+    folders = sorted({folder for link in new for folder in link.destination.parents
+                      if not folder.exists()})
+    batch = Batch(_new_batch_id(config), plan.download, "applying", records,
+                  tuple(str(folder) for folder in folders))
+    if not records and any(earlier.download == plan.download and earlier.status == "applied"
+                           for earlier in load_batches(config)):
+        # Recording it would leave the download applied after the batch that linked is undone.
+        return replace(batch, status="applied")
+    # On record before anything is made, so that a run killed part way can be undone.
+    _save_batch(batch, config)
+
+    made_folders, made_links = [], []
+    try:
+        for folder in folders:
+            with _noting(made_folders, folder):
+                folder.mkdir()
+        for record in records:
+            destination = Path(record.destination)
+            with _noting(made_links, destination):
+                os.link(record.source, destination)
+        batch = replace(batch, status="applied")
+        _save_batch(batch, config)
+    except BaseException:
+        # A rollback that cannot finish leaves the record, for undo to work from.
+        with contextlib.suppress(OSError):
+            for destination in made_links:
+                destination.unlink(missing_ok=True)
+            _remove_empty_folders(made_folders)
+            _record_path(batch.id, config).unlink()
+        raise
+    return batch
+
+
+def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str]]:
+    """Take a batch's links out of the library.
+
+    Returns the files removed, and those kept with the reason for each.
+    """
+    batch = next((batch for batch in load_batches(config) if batch.id == batch_id), None)
+    if batch is None:
+        raise OrganizeError(f"there is no batch {batch_id!r}")
+    if batch.status == "undone":
+        raise OrganizeError(f"batch {batch_id} is already undone")
+    removed, kept = [], []
+    for record in batch.links:
+        destination = Path(record.destination)
+        try:
+            found = destination.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if found.st_ino != record.inode:
+            kept.append(f"{destination}: changed since it was linked")
+        elif found.st_nlink < 2:
+            kept.append(f"{destination}: this is the last copy")
+        else:
+            destination.unlink()
+            removed.append(record.destination)
+    _remove_empty_folders(Path(folder) for folder in batch.created_dirs)
+    _save_batch(replace(batch, status="undone"), config)
+    return removed, kept

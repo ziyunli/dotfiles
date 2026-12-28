@@ -4,12 +4,14 @@ import dataclasses
 import importlib.util
 import json
 import os
+import shutil
 import socketserver
 import sys
 import tempfile
 import threading
 import unittest
 import xmlrpc.client
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # install.sh links every file under devices/currant/, so loading the script must
@@ -23,6 +25,19 @@ organize = importlib.util.module_from_spec(_spec)
 # dataclasses looks the module up by name while it builds the classes.
 sys.modules[_spec.name] = organize
 _spec.loader.exec_module(organize)
+
+# What to do just before a hardlink is made or a file is renamed into place, so a
+# test can change the disk or interrupt part way through a run. Audit hooks cannot
+# be removed, so there is one for the whole run and a test fills these in.
+BEFORE = {"os.link": [], "os.rename": []}
+
+
+def _audit(event, args):
+    for action in BEFORE.get(event, ()):
+        action(Path(args[1]))
+
+
+sys.addaudithook(_audit)
 
 PLAN = {
     "download": "[Group] Example Saga [01-03]",
@@ -50,6 +65,14 @@ SAGA_FILES = {source: b"data" for source in (
     "menu/menu 01.mkv", "cover.jpg", "fonts.zip", "readme.txt")}
 SAGA_FOLDER = "anime/Example Saga (2002) [tmdbid-11111]"
 FILM_FOLDER = "movies/Example Saga Afterglow (2006) [tmdbid-22222]"
+# Where applying PLAN puts its five files, in plan order, and the folders it makes.
+SAGA_LINKS = (
+    f"{SAGA_FOLDER}/Season 01/S01E01.mkv",
+    f"{SAGA_FOLDER}/Season 01/S01E01.sc.ass",
+    f"{SAGA_FOLDER}/Season 01/S01E02-E03.mkv",
+    f"{SAGA_FOLDER}/Season 00/S00E04.mkv",
+    f"{FILM_FOLDER}/Example Saga Afterglow (2006) [tmdbid-22222].mkv")
+SAGA_FOLDERS = (SAGA_FOLDER, f"{SAGA_FOLDER}/Season 00", f"{SAGA_FOLDER}/Season 01", FILM_FOLDER)
 
 # A real reply to the d.multicall2 call, with invented names: a finished
 # multi-file torrent and an unfinished single-file one.
@@ -562,6 +585,18 @@ class CheckLibraryTest(CheckSandbox):
         os.link(self.saga / "[Group] Example Saga [01].mkv", folder / "S01E01.mkv")
         self.assertEqual(self.check(), [])
 
+    def test_a_file_where_a_folder_is_needed_is_refused_once(self):
+        # Several files of the plan need each of the first two.
+        for blocked in (SAGA_FOLDER, f"{SAGA_FOLDER}/Season 01", FILM_FOLDER):
+            with self.subTest(blocked):
+                path = self.add_library_file(blocked)
+                self.assertEqual(self.assert_problem("not a folder"), f"{blocked} is not a folder")
+                path.unlink()
+
+    def test_a_dangling_symlink_where_a_folder_is_needed_is_refused(self):
+        (self.home / "watch" / SAGA_FOLDER).symlink_to("gone")
+        self.assert_problem("not a folder")
+
     def test_an_episode_or_film_the_library_has_in_another_file_is_refused(self):
         for existing in (f"{SAGA_FOLDER}/Season 01/S01E01.mp4",
                          f"{SAGA_FOLDER}/Season 1/Example Saga - s01e01 [1080p].MP4",
@@ -657,6 +692,433 @@ class CheckLibraryTest(CheckSandbox):
         self.config = dataclasses.replace(self.config, libraries={
             **self.config.libraries, "anime": Path(other_disk.name)})
         self.assert_problem("same disk")
+
+
+class ApplySandbox(CheckSandbox):
+    """The download of PLAN, ready to be applied."""
+
+    def setUp(self):
+        super().setUp()
+        self.plan = self.load()
+
+    def load(self, **overrides):
+        return organize.load_plan(self.write_plan(**overrides))
+
+    def apply(self, **overrides):
+        plan = self.load(**overrides)
+        code = organize.review_code(plan, organize.plan_links(plan, self.config))
+        return organize.apply_plan(plan, self.config, code)
+
+    def before_each(self, event, action):
+        """Have action called with the destination just before each real os.link or os.rename."""
+        BEFORE[event].append(action)
+        self.addCleanup(BEFORE[event].clear)
+
+    def skip_if_root(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can write to a read-only folder")
+
+    def library_files(self) -> list[str]:
+        """Everything in the libraries, folders included, so nothing is left behind unseen."""
+        return sorted(path.relative_to(self.home / "watch").as_posix()
+                      for library in self.config.libraries.values()
+                      for path in library.rglob("*"))
+
+    def downloads_snapshot(self) -> dict:
+        return {path: (path.lstat().st_ino, path.read_bytes())
+                for path in self.config.downloads.rglob("*") if path.is_file()}
+
+    def record_path(self, batch_id) -> Path:
+        return self.config.state / "batches" / f"{batch_id}.json"
+
+    def write_record(self, batch_id, **changes) -> Path:
+        path = self.record_path(batch_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        record = {"download": "Other", "status": "applied", "links": [], "created_dirs": []}
+        path.write_text(json.dumps({**record, **changes}), encoding="utf-8")
+        return path
+
+    def statuses(self) -> list[str]:
+        return [batch.status for batch in organize.load_batches(self.config)]
+
+
+class ReviewCodeTest(ApplySandbox):
+    def code(self) -> str:
+        return organize.review_code(self.plan, organize.plan_links(self.plan, self.config))
+
+    def test_code_is_eight_hex_digits_that_last_until_something_changes(self):
+        code = self.code()
+        self.assertRegex(code, r"\A[0-9a-f]{8}\Z")
+        self.assertEqual(self.code(), code)
+
+    def test_code_covers_where_files_go(self):
+        code = self.code()
+        (self.config.libraries["movies"] / "Afterglow Old Name (2006) [tmdbid-22222]").mkdir()
+        self.assertNotEqual(self.code(), code)
+
+    def test_code_covers_the_folder_behind_a_destination(self):
+        library = self.config.libraries["movies"]
+        folder = self.home / "watch" / FILM_FOLDER
+        for name in ("one", "two"):
+            (library / name).mkdir()
+        folder.symlink_to("one")
+        code = self.code()
+        folder.unlink()
+        folder.symlink_to("two")
+        self.assertNotEqual(self.code(), code)
+
+    def test_code_covers_the_file_behind_a_source(self):
+        source = self.saga / "Afterglow.mkv"
+        for name in ("one.bin", "two.bin"):
+            (self.saga / name).write_bytes(b"data")
+        source.unlink()
+        source.symlink_to("one.bin")
+        code = self.code()
+        source.unlink()
+        source.symlink_to("two.bin")
+        self.assertNotEqual(self.code(), code)
+
+
+class ApplyTest(ApplySandbox):
+    def test_apply_links_and_leaves_sources_alone(self):
+        sources = self.downloads_snapshot()
+        batch = self.apply()
+        for record in batch.links:
+            self.assertTrue(os.path.samefile(record.source, record.destination))
+            self.assertEqual(record.inode, os.stat(record.source).st_ino)
+        self.assertEqual(batch.status, "applied")
+        self.assertEqual(batch.download, PLAN["download"])
+        self.assertEqual([record.destination for record in batch.links],
+                         [str(self.home / "watch" / name) for name in SAGA_LINKS])
+        self.assertEqual(batch.created_dirs,
+                         tuple(str(self.home / "watch" / name) for name in SAGA_FOLDERS))
+        self.assertRegex(batch.id, r"\A\d{8}-\d{6}\Z")
+        self.assertEqual(organize.load_batches(self.config), [batch])
+        self.assertEqual(self.downloads_snapshot(), sources)
+
+    def test_record_lists_every_link_and_folder_before_the_first_link(self):
+        seen = []
+        self.before_each("os.link", lambda destination: seen.append(organize.load_batches(self.config)))
+        batch = self.apply()
+        self.assertEqual(seen[0], [dataclasses.replace(batch, status="applying")])
+
+    def test_plan_changed_after_review_is_refused(self):
+        code = organize.review_code(self.plan, organize.plan_links(self.plan, self.config))
+        changed = dataclasses.replace(self.plan, skipped=())
+        with self.assertRaisesRegex(organize.OrganizeError, "changed since"):
+            organize.apply_plan(changed, self.config, code)
+        self.assertEqual(self.library_files(), [])
+
+    def test_problems_block_apply(self):
+        self.add_saga(complete=False)
+        with self.assertRaisesRegex(organize.OrganizeError, "not finished"):
+            self.apply()
+        self.assertEqual(self.library_files(), [])
+        self.assertEqual(organize.load_batches(self.config), [])
+
+    def test_every_problem_is_given_on_one_line(self):
+        self.add_saga(complete=False)
+        with self.assertRaises(organize.OrganizeError) as caught:
+            self.apply(questions=["Special or film?"])
+        self.assertEqual(
+            str(caught.exception),
+            f"open question: Special or film?; {PLAN['download']} is not finished downloading")
+
+    def test_a_symlinked_source_is_linked_as_the_file_it_points_to(self):
+        source = self.saga / "SP/特典 01.mkv"
+        original = self.saga / "originals/01.mkv"
+        original.parent.mkdir()
+        source.rename(original)
+        source.symlink_to("../originals/01.mkv")
+        batch = self.apply(skipped=[*PLAN["skipped"], {"reason": "x", "sources": ["originals/"]}])
+        record = batch.links[3]
+        self.assertFalse(Path(record.destination).is_symlink())
+        self.assertTrue(os.path.samefile(record.destination, original))
+        self.assertEqual(record.source, str(original.resolve()))
+
+    def test_reapplying_records_no_new_links(self):
+        first = self.apply()
+        again = self.apply()
+        self.assertEqual(again.links, ())
+        self.assertEqual(again.status, "applied")
+        self.assertEqual(organize.load_batches(self.config), [first])
+
+    def test_only_links_made_by_the_run_are_recorded(self):
+        destination = self.home / "watch" / SAGA_LINKS[0]
+        destination.parent.mkdir(parents=True)
+        os.link(self.saga / "[Group] Example Saga [01].mkv", destination)
+        batch = self.apply()
+        self.assertEqual([record.destination for record in batch.links],
+                         [str(self.home / "watch" / name) for name in SAGA_LINKS[1:]])
+        organize.undo_batch(batch.id, self.config)
+        self.assertTrue(destination.exists())
+
+    def test_nothing_to_link_is_recorded_if_no_applied_batch_has_the_download(self):
+        # Neither an applied batch of another download nor an undone one of this counts.
+        self.add_download("Other.mkv", {"Other.mkv": b"data"})
+        self.apply(download="Other.mkv", skipped=[],
+                   **only(FILM, tmdb_id=33333, files=[{"source": "Other.mkv"}]))
+        organize.undo_batch(self.apply().id, self.config)
+        links = organize.plan_links(self.plan, self.config)
+        for link in links:
+            link.destination.parent.mkdir(parents=True, exist_ok=True)
+            os.link(link.source, link.destination)
+        batch = self.apply()
+        self.assertEqual((batch.links, batch.created_dirs, batch.status), ((), (), "applied"))
+        self.assertEqual(organize.load_batches(self.config)[-1], batch)
+        self.assertEqual(organize.undo_batch(batch.id, self.config), ([], []))
+        for link in links:
+            self.assertTrue(link.destination.exists())
+
+    def test_a_batch_id_already_taken_gets_a_number(self):
+        now = datetime.now()
+        taken = [f"{now + timedelta(seconds=later):%Y%m%d-%H%M%S}" for later in range(60)]
+        for batch_id in taken:
+            self.write_record(batch_id)
+        batch = self.apply()
+        stamp, number = batch.id.rsplit("-", 1)
+        self.assertIn(stamp, taken)
+        self.assertEqual(number, "2")
+        self.assertEqual(len(organize.load_batches(self.config)), len(taken) + 1)
+
+
+class RollbackTest(ApplySandbox):
+    def assert_nothing_applied(self):
+        self.assertEqual(self.library_files(), [])
+        self.assertEqual(organize.load_batches(self.config), [])
+
+    def test_failure_partway_removes_everything_from_this_run(self):
+        self.skip_if_root()
+        movies = self.config.libraries["movies"]
+        movies.chmod(0o555)
+        self.addCleanup(movies.chmod, 0o755)
+        sources = self.downloads_snapshot()
+        with self.assertRaises(PermissionError):
+            self.apply()
+        self.assert_nothing_applied()
+        self.assertEqual(self.downloads_snapshot(), sources)
+
+    def test_a_failed_link_removes_earlier_ones_but_no_folder_the_run_did_not_make(self):
+        self.skip_if_root()
+        film = self.home / "watch" / FILM_FOLDER
+        film.mkdir()
+        film.chmod(0o555)
+        self.addCleanup(film.chmod, 0o755)
+        with self.assertRaises(PermissionError):
+            self.apply()
+        self.assertEqual(self.library_files(), [FILM_FOLDER])
+        self.assertEqual(organize.load_batches(self.config), [])
+
+    def test_a_file_that_appears_at_a_destination_survives(self):
+        film = self.home / "watch" / SAGA_LINKS[-1]
+
+        def someone_else(destination):
+            if destination == film:
+                film.write_bytes(b"theirs")
+
+        self.before_each("os.link", someone_else)
+        with self.assertRaises(FileExistsError):
+            self.apply()
+        self.assertEqual(film.read_bytes(), b"theirs")
+        self.assertEqual(self.library_files(), [FILM_FOLDER, SAGA_LINKS[-1]])
+        self.assertEqual(organize.load_batches(self.config), [])
+
+    def test_ctrl_c_before_a_link_removes_everything_from_this_run(self):
+        def interrupt(destination):
+            if destination.name == "S01E02-E03.mkv":
+                raise KeyboardInterrupt
+
+        self.before_each("os.link", interrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply()
+        self.assert_nothing_applied()
+
+    def test_ctrl_c_just_after_a_link_removes_that_link_too(self):
+        made = []
+
+        def interrupt(frame, event, function):
+            if event == "c_return" and function is os.link:
+                made.extend(self.library_files())
+                raise KeyboardInterrupt
+
+        self.addCleanup(sys.setprofile, None)
+        with self.assertRaises(KeyboardInterrupt):
+            sys.setprofile(interrupt)
+            self.apply()
+        self.assertIn(SAGA_LINKS[0], made)
+        self.assert_nothing_applied()
+
+    def test_a_rollback_that_cannot_finish_keeps_the_batch_for_undo(self):
+        self.skip_if_root()
+        season = self.home / "watch" / SAGA_FOLDER / "Season 01"
+        film = self.home / "watch" / SAGA_LINKS[-1]
+
+        def lock_folders(destination):
+            if destination == film:
+                season.chmod(0o555)
+                film.parent.chmod(0o555)
+
+        self.before_each("os.link", lock_folders)
+        with self.assertRaises(PermissionError) as caught:
+            self.apply()
+        # The failure that started it, not the one met while rolling back.
+        self.assertEqual(Path(caught.exception.filename2), film)
+        season.chmod(0o755)
+        film.parent.chmod(0o755)
+        self.assertTrue((season / "S01E01.mkv").exists())
+        [batch] = organize.load_batches(self.config)
+        self.assertEqual(batch.status, "applying")
+        organize.undo_batch(batch.id, self.config)
+        self.assertEqual(self.library_files(), [])
+
+
+class UndoTest(ApplySandbox):
+    def setUp(self):
+        super().setUp()
+        self.batch = self.apply()
+        self.destinations = [self.home / "watch" / name for name in SAGA_LINKS]
+
+    def undo(self):
+        return organize.undo_batch(self.batch.id, self.config)
+
+    def test_undo_removes_links_and_empty_folders(self):
+        sources = self.downloads_snapshot()
+        removed, kept = self.undo()
+        self.assertEqual(removed, [str(path) for path in self.destinations])
+        self.assertEqual(kept, [])
+        self.assertEqual(self.library_files(), [])
+        self.assertEqual(self.downloads_snapshot(), sources)
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_keeps_last_copy(self):
+        shutil.rmtree(self.saga)
+        removed, kept = self.undo()
+        self.assertEqual(removed, [])
+        self.assertEqual(len(kept), 5)
+        for line, path in zip(kept, self.destinations):
+            self.assertIn(str(path), line)
+            self.assertIn("last copy", line)
+            self.assertTrue(path.is_file())
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_keeps_replaced_file(self):
+        replaced = self.destinations[0]
+        replaced.unlink()
+        replaced.write_bytes(b"a better copy")
+        removed, kept = self.undo()
+        self.assertEqual(removed, [str(path) for path in self.destinations[1:]])
+        [line] = kept
+        self.assertIn(str(replaced), line)
+        self.assertIn("changed", line)
+        self.assertEqual(replaced.read_bytes(), b"a better copy")
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_keeps_folder_with_other_files(self):
+        self.destinations[0].with_name("S01E01.nfo").write_bytes(b"details")
+        self.undo()
+        self.assertEqual(self.library_files(), [
+            SAGA_FOLDER, f"{SAGA_FOLDER}/Season 01", f"{SAGA_FOLDER}/Season 01/S01E01.nfo"])
+
+    def test_undo_passes_over_files_already_gone(self):
+        self.destinations[0].unlink()
+        # A file where the folder was leaves nothing at the path inside it either.
+        season = self.destinations[3].parent
+        shutil.rmtree(season)
+        season.write_bytes(b"not a folder")
+        removed, kept = self.undo()
+        self.assertEqual(removed, [str(self.destinations[index]) for index in (1, 2, 4)])
+        self.assertEqual(kept, [])
+        self.assertEqual(season.read_bytes(), b"not a folder")
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_leaves_a_folder_that_has_become_a_symlink(self):
+        title = self.home / "watch" / SAGA_FOLDER
+        title.rename(self.home / "moved")
+        title.symlink_to(self.home / "moved")
+        removed, kept = self.undo()
+        self.assertEqual((len(removed), kept), (5, []))
+        self.assertTrue(title.is_symlink())
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_interrupted_batch_can_be_undone(self):
+        path = self.record_path(self.batch.id)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**record, "status": "applying"}), encoding="utf-8")
+        self.destinations[1].unlink()
+        removed, kept = self.undo()
+        self.assertEqual((len(removed), kept), (4, []))
+        self.assertEqual(self.library_files(), [])
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_that_stops_on_an_error_can_be_run_again(self):
+        self.skip_if_root()
+        season = self.destinations[3].parent
+        season.chmod(0o555)
+        with self.assertRaises(PermissionError):
+            self.undo()
+        self.assertEqual(self.statuses(), ["applied"])
+        season.chmod(0o755)
+        self.undo()
+        self.assertEqual(self.library_files(), [])
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_unknown_or_undone_batch_is_refused(self):
+        # A path to a real record is not an id.
+        for batch_id in ("20000101-000000", f"../batches/{self.batch.id}"):
+            with self.subTest(batch_id), self.assertRaisesRegex(organize.OrganizeError, "no batch"):
+                organize.undo_batch(batch_id, self.config)
+        self.assertEqual(self.statuses(), ["applied"])
+        self.undo()
+        with self.assertRaisesRegex(organize.OrganizeError, "already undone"):
+            self.undo()
+
+
+class BatchRecordTest(ApplySandbox):
+    def test_there_are_no_batches_before_the_first_apply(self):
+        self.assertEqual(organize.load_batches(self.config), [])
+
+    def test_batches_are_listed_oldest_first(self):
+        ids = ["20261227-093000", "20261227-093000-2", "20261227-093000-10", "20261227-093001"]
+        for batch_id in reversed(ids):
+            self.write_record(batch_id)
+        self.assertEqual([batch.id for batch in organize.load_batches(self.config)], ids)
+
+    def test_a_record_that_never_reached_its_place_is_ignored(self):
+        def die(destination):
+            raise KeyboardInterrupt
+
+        self.before_each("os.rename", die)
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply()
+        self.assertEqual(len(list((self.config.state / "batches").iterdir())), 1)
+        self.assertEqual(organize.load_batches(self.config), [])
+        self.assertEqual(self.library_files(), [])
+
+    def test_an_unusable_record_stops_and_is_named(self):
+        record = {"download": "Other", "status": "applied", "links": [], "created_dirs": []}
+        link = {"source": "/a", "destination": "/b", "inode": 5}
+        path = self.write_record("20261227-093000")
+        for case, content in {
+            "not JSON": "{",
+            "not an object": "[]",
+            "a key missing": without(record, "status"),
+            "an unknown key": {**record, "extra": 1},
+            "an unknown status": {**record, "status": "done"},
+            "links that are not a list": {**record, "links": None},
+            "a link with a key missing": {**record, "links": [without(link, "inode")]},
+            "an inode that is not a number": {**record, "links": [{**link, "inode": "5"}]},
+            "a folder that is not text": {**record, "created_dirs": [1]},
+        }.items():
+            with self.subTest(case):
+                path.write_text(content if isinstance(content, str) else json.dumps(content),
+                                encoding="utf-8")
+                with self.assertRaisesRegex(organize.OrganizeError, path.name):
+                    organize.load_batches(self.config)
+        with self.subTest("unreadable"):
+            path.unlink()
+            path.mkdir()
+            with self.assertRaisesRegex(organize.OrganizeError, path.name):
+                organize.load_batches(self.config)
 
 
 if __name__ == "__main__":
