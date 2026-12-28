@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Tests for the script behind the organize-downloads skill."""
+import contextlib
 import dataclasses
+import fcntl
 import importlib.util
+import io
 import json
 import os
+import re
 import shutil
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,15 +31,17 @@ organize = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = organize
 _spec.loader.exec_module(organize)
 
-# What to do just before a hardlink is made or a file is renamed into place, so a
-# test can change the disk or interrupt part way through a run. Audit hooks cannot
-# be removed, so there is one for the whole run and a test fills these in.
-BEFORE = {"os.link": [], "os.rename": []}
+# What to do just before a hardlink is made, a file is renamed into place or a lock
+# is asked for, so a test can change the disk, interrupt part way through a run or
+# see a thread about to wait. Audit hooks cannot be removed, so there is one for
+# the whole run and a test fills these in.
+BEFORE = {"os.link": [], "os.rename": [], "fcntl.flock": []}
 
 
 def _audit(event, args):
     for action in BEFORE.get(event, ()):
-        action(Path(args[1]))
+        # The second argument is where a link or rename goes, or what flock is to do.
+        action(args[1] if event == "fcntl.flock" else Path(args[1]))
 
 
 sys.addaudithook(_audit)
@@ -376,6 +383,9 @@ class RtorrentTest(RtorrentSandbox):
             return b"Status: 200 OK\r\n\r\n" + xmlrpc.client.dumps(
                 (value,), methodresponse=True).encode()
 
+        def completion(value):
+            return response([[value, 0, "/data", "Example Film.mkv"]])
+
         fault = xmlrpc.client.dumps(xmlrpc.client.Fault(-506, "Method not defined")).encode()
         for case, reply in {
             "nothing": b"",
@@ -384,6 +394,12 @@ class RtorrentTest(RtorrentSandbox):
             "a fault": b"Status: 200 OK\r\n\r\n" + fault,
             "not a list": response(5),
             "rows of the wrong shape": response([["only one column"]]),
+            "completion as text, which would read as complete": completion("0"),
+            "completion that is neither 0 nor 1": completion(2),
+            "completion as a boolean": completion(True),
+            "a struct member with no value": (
+                b"Status: 200 OK\r\n\r\n<methodResponse><params><param><value><struct>"
+                b"<member><name>x</name></member></struct></value></param></params></methodResponse>"),
         }.items():
             with self.subTest(case):
                 self.reply = reply
@@ -1271,5 +1287,526 @@ class BatchRecordTest(ApplySandbox):
                 organize.load_batches(self.config)
 
 
+class DownloadSandbox(ApplySandbox):
+    """The download of PLAN, beside whatever else a test adds."""
+
+    def apply_film(self, name, tmdb_id=33333, **download):
+        """Add a download of one film and apply it, giving the batch."""
+        self.add_download(name, {name: b"data"}, **download)
+        return self.apply(download=name, skipped=[],
+                          allow_untracked=not download.get("tracked", True),
+                          **only(FILM, tmdb_id=tmdb_id, files=[{"source": name}]))
+
+    def downloads(self) -> list:
+        return organize.list_downloads(self.config)
+
+
+class StatesTest(DownloadSandbox):
+    def test_states(self):
+        self.add_download("unfinished.mkv", {"unfinished.mkv": b"data"}, complete=False)
+        self.add_download("untracked.mkv", {"untracked.mkv": b"data"}, tracked=False)
+        applied = self.apply_film("applied.mkv", 1)
+        emptied = self.apply_film("emptied.mkv", 2)
+        for record in emptied.links:
+            os.unlink(record.destination)
+        organize.undo_batch(self.apply_film("undone.mkv", 3).id, self.config)
+        orphan = self.apply_film("orphan.mkv", 4, tracked=False)
+        self.add_download("ignored.mkv", {"ignored.mkv": b"data"})
+        organize.set_ignored("ignored.mkv", True, self.config)
+        # Magnet links leave files of this kind; a folder is a download whatever its name.
+        (self.config.downloads / "0123ABCD.meta").write_bytes(b"data")
+        self.add_download("folder.meta", {"a.mkv": b"data"})
+
+        self.assertEqual(self.downloads(), [
+            organize.Download(PLAN["download"], "ready", None),
+            organize.Download("applied.mkv", "organized", applied.id),
+            organize.Download("emptied.mkv", "organized", emptied.id),
+            organize.Download("folder.meta", "ready", None),
+            organize.Download("ignored.mkv", "ignored", None),
+            organize.Download("orphan.mkv", "organized", orphan.id),
+            organize.Download("undone.mkv", "ready", None),
+            organize.Download("unfinished.mkv", "unfinished", None),
+            organize.Download("untracked.mkv", "untracked", None)])
+
+    def test_ignored_comes_before_organized_which_comes_before_rtorrent(self):
+        batch = self.apply_film("film.mkv")
+        self.torrents[-1][0] = 0  # incomplete again
+        organize.set_ignored("film.mkv", True, self.config)
+        self.assertEqual(self.downloads()[-1], organize.Download("film.mkv", "ignored", batch.id))
+        organize.set_ignored("film.mkv", False, self.config)
+        self.assertEqual(self.downloads()[-1], organize.Download("film.mkv", "organized", batch.id))
+
+    def test_the_batch_is_the_latest_one_still_applied(self):
+        for batch_id, status in (("20261227-093000", "applied"),
+                                 ("20261227-093000-2", "applied"),
+                                 ("20261227-093000-10", "applied"),
+                                 ("20261227-093001", "undone"),
+                                 ("20261227-093002", "applying")):
+            self.write_record(batch_id, download=PLAN["download"], status=status)
+        self.assertEqual(self.downloads(), [
+            organize.Download(PLAN["download"], "organized", "20261227-093000-10")])
+
+    def test_an_unfinished_run_does_not_change_the_state(self):
+        self.write_record("20261227-093000", download=PLAN["download"], status="applying")
+        self.assertEqual(self.downloads(), [organize.Download(PLAN["download"], "ready", None)])
+
+
+class IgnoreTest(DownloadSandbox):
+    def state(self) -> str:
+        [download] = self.downloads()
+        return download.state
+
+    def ignore(self, name=PLAN["download"], ignored=True):
+        organize.set_ignored(name, ignored, self.config)
+
+    def test_a_download_stays_ignored_until_unignored(self):
+        self.ignore()
+        self.ignore()
+        self.assertEqual(self.state(), "ignored")
+        self.ignore(ignored=False)
+        self.assertEqual(self.state(), "ready")
+
+    def test_only_a_download_that_is_there_can_be_ignored(self):
+        for name in ("Mistyped", "", ".", "..", f"{PLAN['download']}/SP"):
+            with self.subTest(name), self.assertRaisesRegex(organize.OrganizeError, "no download"):
+                self.ignore(name)
+        self.assertFalse((self.config.state / "ignored.json").exists())
+
+    def test_unignoring_a_name_that_is_not_ignored_is_refused(self):
+        with self.assertRaisesRegex(organize.OrganizeError, "not ignored"):
+            self.ignore(ignored=False)
+
+    def test_a_download_that_has_gone_can_be_unignored(self):
+        self.ignore()
+        shutil.rmtree(self.saga)
+        self.ignore(ignored=False)
+        self.add_saga()
+        self.assertEqual(self.state(), "ready")
+
+    def test_a_list_that_never_reached_its_place_changes_nothing(self):
+        def die(destination):
+            raise KeyboardInterrupt
+
+        self.ignore()
+        self.before_each("os.rename", die)
+        with self.assertRaises(KeyboardInterrupt):
+            self.ignore(ignored=False)
+        self.assertEqual(self.state(), "ignored")
+
+    def test_an_unusable_list_stops_and_is_named(self):
+        path = self.config.state / "ignored.json"
+        path.parent.mkdir(parents=True)
+        for content in ("{", "{}", "[1]"):
+            path.write_text(content, encoding="utf-8")
+            for use in (self.downloads, self.ignore):
+                with self.subTest(content=content, use=use.__name__):
+                    with self.assertRaisesRegex(organize.OrganizeError, "ignored.json"):
+                        use()
+                    self.assertEqual(path.read_text(encoding="utf-8"), content)
+        with self.subTest("unreadable"):
+            path.unlink()
+            path.mkdir()
+            with self.assertRaisesRegex(organize.OrganizeError, "ignored.json"):
+                self.downloads()
+
+
+class CommandSandbox(DownloadSandbox):
+    """Runs commands as main does for the command line, keeping what they print."""
+
+    SAGA_LINE = f"ready        {PLAN['download']}"
+
+    def run_command(self, *argv) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = organize.main(list(argv), self.config)
+        return status, out.getvalue(), err.getvalue()
+
+    def output_of(self, *argv) -> list[str]:
+        """The lines printed by a command that works."""
+        status, out, err = self.run_command(*argv)
+        self.assertEqual((status, err), (0, ""))
+        return out.splitlines()
+
+    def error_of(self, *argv) -> str:
+        """The one line printed by a command that meets a problem."""
+        status, out, err = self.run_command(*argv)
+        self.assertEqual((status, out), (1, ""))
+        self.assertEqual(err.splitlines(keepends=True), [err])
+        self.assertRegex(err, r"\Aerror: .*\n\Z")
+        return err
+
+    def apply_arguments(self, **overrides) -> tuple[str, str, str]:
+        path = self.write_plan(**overrides)
+        plan = organize.load_plan(path)
+        code = organize.review_code(plan, organize.plan_links(plan, self.config))
+        return "apply", str(path), code
+
+
+class ListCommandTest(CommandSandbox):
+    def test_list_hides_handled_downloads(self):
+        batch = self.apply_film("applied.mkv")
+        self.add_download("ignored.mkv", {"ignored.mkv": b"data"})
+        organize.set_ignored("ignored.mkv", True, self.config)
+        self.assertEqual(self.output_of("list"),
+                         [self.SAGA_LINE, "1 organized, 1 ignored (--all to show)"])
+        self.assertEqual(self.output_of("list", "--all"), [
+            self.SAGA_LINE,
+            f"organized    applied.mkv  (batch {batch.id})",
+            "ignored      ignored.mkv"])
+
+    def test_list_counts_only_what_it_hides(self):
+        organize.set_ignored(PLAN["download"], True, self.config)
+        self.assertEqual(self.output_of("list"), ["1 ignored (--all to show)"])
+
+    def test_list_reports_interrupted_batch(self):
+        # The download is no longer in the folder, and its batch is still reported.
+        self.write_record("20261227-093000", download="Gone", status="applying")
+        interrupted = ("interrupted  Gone  (batch 20261227-093000, "
+                       "to undo: organize.py undo 20261227-093000)")
+        for command in (("list",), ("list", "--all")):
+            with self.subTest(command):
+                self.assertEqual(self.output_of(*command), [self.SAGA_LINE, interrupted])
+
+
+class ApplyCommandTest(CommandSandbox):
+    def test_apply_says_what_it_did_and_how_to_undo_it(self):
+        lines = self.output_of(*self.apply_arguments())
+        [batch] = organize.load_batches(self.config)
+        self.assertEqual(lines, [f"files linked: 5 (batch {batch.id})",
+                                 f"to undo: organize.py undo {batch.id}"])
+
+    def test_apply_with_nothing_new_to_link_offers_no_undo(self):
+        self.apply()
+        self.assertEqual(self.output_of(*self.apply_arguments()), ["nothing new to link"])
+
+    def test_undo_says_what_it_removed_and_kept(self):
+        batch = self.apply()
+        replaced = self.home / "watch" / SAGA_LINKS[0]
+        replaced.unlink()
+        replaced.write_bytes(b"a better copy")
+        self.assertEqual(self.output_of("undo", batch.id), [
+            "files removed: 4", f"kept {replaced}: changed since it was linked"])
+        self.assertIn("already undone", self.error_of("undo", batch.id))
+
+    def test_a_failed_apply_names_the_batch_it_left_behind(self):
+        def delete_the_download(destination):
+            if destination == self.home / "watch" / SAGA_LINKS[-1]:
+                shutil.rmtree(self.saga)
+
+        arguments = self.apply_arguments()
+        self.before_each("os.link", delete_the_download)
+        line = self.error_of(*arguments)
+        [batch] = organize.load_batches(self.config)
+        self.assertIn("No such file or directory", line)
+        self.assertIn(f"batch {batch.id} was interrupted, to undo: organize.py undo {batch.id}",
+                      line)
+
+    def test_a_refusal_before_the_check_still_names_the_interrupted_batch(self):
+        self.write_record("20261227-093000", download=PLAN["download"], status="applying")
+        line = self.error_of("apply", str(self.write_plan()), "00000000")
+        self.assertIn("changed since", line)
+        self.assertIn("to undo: organize.py undo 20261227-093000", line)
+
+    def test_the_interrupted_batch_is_not_named_twice(self):
+        self.write_record("20261227-093000", download=PLAN["download"], status="applying")
+        line = self.error_of(*self.apply_arguments())
+        self.assertIn("undo batch 20261227-093000 first", line)
+        self.assertEqual(line.count("20261227-093000"), 1, line)
+
+    def test_a_failed_apply_mentions_no_other_downloads_batch(self):
+        self.write_record("20261227-093000", download="Other", status="applying")
+        line = self.error_of("apply", str(self.write_plan()), "00000000")
+        self.assertNotIn("20261227-093000", line)
+
+
+class CommandTest(CommandSandbox):
+    def test_ignore_and_unignore_say_what_they_did(self):
+        name = PLAN["download"]
+        self.assertEqual(self.output_of("ignore", name), [f"ignored: {name}"])
+        self.assertEqual(self.output_of("list"), ["1 ignored (--all to show)"])
+        self.assertEqual(self.output_of("unignore", name), [f"no longer ignored: {name}"])
+        self.assertEqual(self.output_of("list"), [self.SAGA_LINE])
+
+    def test_ignore_unknown_name_is_refused(self):
+        self.assertIn("Mistyped", self.error_of("ignore", "Mistyped"))
+        self.assertEqual(self.output_of("list"), [self.SAGA_LINE])
+
+    def test_errors_are_one_line(self):
+        with self.subTest("a problem the script found"):
+            working = self.config
+            self.config = dataclasses.replace(working, rtorrent_socket=Path("missing.sock"))
+            self.assertIn("rtorrent", self.error_of("list"))
+            self.config = working
+        with self.subTest("a problem the filesystem found"):
+            shutil.rmtree(self.config.downloads)
+            self.assertIn(f"No such file or directory: {self.config.downloads}",
+                          self.error_of("list"))
+
+    def test_a_bug_still_shows_a_traceback(self):
+        self.config = dataclasses.replace(self.config, state=None)
+        with self.assertRaises(AttributeError):
+            self.run_command("undo", "20261227-093000")
+
+
+class EscapingTest(CommandSandbox):
+    def test_names_from_strangers_are_escaped(self):
+        for name in ("a\nready        b", "c\x1b[2Jd", "e\u202egpj.mkv", "例 Saga\u3000第一季"):
+            self.add_download(name, {name: b"data"}, tracked=False)
+        self.assertEqual(self.output_of("list"), [
+            self.SAGA_LINE,
+            r"untracked    a\nready        b",
+            r"untracked    c\x1b[2Jd",
+            r"untracked    e\u202egpj.mkv",
+            "untracked    例 Saga\u3000第一季"])
+
+    def test_every_kind_of_invisible_character_is_escaped(self):
+        # A tab, a C1 control, a tag character, the line and paragraph separators,
+        # a private use character and an unassigned one.
+        self.write_record("20261227-093000", status="applying",
+                          download="x\t\x9b\U000e0001\u2028\u2029\ue000\u0378y")
+        self.assertIn(r"x\t\x9b\U000e0001\u2028\u2029\ue000\u0378y  (batch",
+                      self.output_of("list")[-1])
+
+    def test_a_name_that_is_not_text_is_escaped(self):
+        name = "bad\udcff.mkv"  # how Python names a file whose name holds the byte 0xff
+        try:
+            (self.config.downloads / name).write_bytes(b"data")
+        except OSError:
+            self.skipTest("this filesystem only takes names that are UTF-8")
+        self.assertEqual(self.output_of("list")[-1], r"untracked    bad\udcff.mkv")
+        self.assertEqual(self.output_of("ignore", name), [r"ignored: bad\udcff.mkv"])
+        self.assertEqual(self.output_of("list", "--all")[-1], r"ignored      bad\udcff.mkv")
+
+    def test_kept_files_and_errors_are_escaped(self):
+        odd = self.config.libraries["movies"] / "a\x1bb.mkv"
+        odd.write_bytes(b"data")
+        self.write_record("20261227-093000", links=[
+            {"source": "/gone", "destination": str(odd), "inode": 1}])
+        self.assertEqual(self.output_of("undo", "20261227-093000")[-1],
+                         f"kept {odd.parent}/a\\x1bb.mkv: changed since it was linked")
+        self.assertIn(r"c\x1b[2Jd", self.error_of("ignore", "c\x1b[2Jd"))
+
+    def test_a_filesystem_error_keeps_names_readable(self):
+        self.skip_if_root()
+        name = "例\u3000Film.mkv"
+        self.add_download(name, {name: b"data"})
+        folder = self.home / "watch" / FILM_FOLDER
+        folder.mkdir()
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o755)
+        line = self.error_of(*self.apply_arguments(
+            download=name, skipped=[], **only(FILM, files=[{"source": name}])))
+        source = (self.config.downloads / name).resolve()
+        self.assertIn(f"Permission denied: {source} -> {folder}", line)
+
+    def test_a_refused_plan_keeps_names_readable(self):
+        outside, below = "例\u3000Saga/..", "例\u3000Saga/SP"
+        for name, plan in ((outside, {"download": outside}), (below, {"download": below}),
+                           (outside, only(SERIES, files=[{**EPISODE, "source": outside}]))):
+            with self.subTest(plan):
+                self.assertIn(f"'{name}'",
+                              self.error_of("apply", str(self.write_plan(**plan)), "00000000"))
+
+
+class UsageTest(Sandbox):
+    COMMANDS = {
+        "list": "show the downloads that still need organizing",
+        "apply": "link the files of a reviewed plan into the library",
+        "undo": "take a batch's links out of the library",
+        "ignore": "leave a download out of the list",
+        "unignore": "list an ignored download again",
+    }
+
+    def exit_of(self, *argv) -> tuple[int, str, str]:
+        """The status argparse exits with, and what it printed, without any colour."""
+        out, err = io.StringIO(), io.StringIO()
+        with self.assertRaises(SystemExit) as caught:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                organize.main(list(argv), self.config)
+        plain = [re.sub(r"\x1b\[[0-9;]*m", "", stream.getvalue()) for stream in (out, err)]
+        return caught.exception.code, *plain
+
+    def test_help_describes_every_command(self):
+        status, out, _ = self.exit_of("--help")
+        self.assertEqual(status, 0)
+        for command, description in self.COMMANDS.items():
+            with self.subTest(command):
+                self.assertIn(f"{command} {description}", " ".join(out.split()))
+                status, own_help, _ = self.exit_of(command, "--help")
+                self.assertEqual(status, 0)
+                self.assertIn(description, " ".join(own_help.split()))
+
+    def test_usage_errors_exit_with_2(self):
+        for argv in ((), ("nonsense",), ("apply",), ("apply", "plan.json"), ("undo",)):
+            with self.subTest(argv):
+                self.assertEqual(self.exit_of(*argv)[0], 2)
+
+    def test_usage_errors_are_escaped(self):
+        status, _, err = self.exit_of("ignore", "one", "two\x1b[2J")
+        self.assertEqual(status, 2)
+        self.assertIn(r"two\x1b[2J", err)
+        self.assertNotIn("\x1b[2J", err)
+
+
+class LockTest(ApplySandbox):
+    """Commands that run at the same time."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_download("Film.mkv", {"Film.mkv": b"data"})
+
+    def prepare_apply(self, **overrides):
+        """An apply that is reviewed now and run when called."""
+        plan = self.load(**overrides)
+        code = organize.review_code(plan, organize.plan_links(plan, self.config))
+        return lambda: organize.apply_plan(plan, self.config, code)
+
+    def start(self, name, operation) -> tuple[threading.Thread, list]:
+        """Call operation on a thread of this name, collecting what it returns or raises."""
+        outcome = []
+
+        def run():
+            try:
+                outcome.append(operation())
+            except Exception as error:
+                outcome.append(error)
+
+        thread = threading.Thread(target=run, name=name)
+        thread.start()
+        self.addCleanup(thread.join)
+        return thread, outcome
+
+    def stop_at(self, event, operation):
+        """Run operation on another thread as far as its first `event`, and hold it there.
+
+        Returns what lets it carry on, the thread and its outcome.
+        """
+        reached, release = threading.Event(), threading.Event()
+
+        def hold(argument):
+            if threading.current_thread().name == "first" and not reached.is_set():
+                reached.set()
+                release.wait(10)
+
+        self.before_each(event, hold)
+        thread, outcome = self.start("first", operation)
+        self.addCleanup(release.set)
+        self.assertTrue(reached.wait(10), outcome)
+        return release, thread, outcome
+
+    def start_waiter(self, operation) -> tuple[threading.Thread, list]:
+        """Run operation on another thread while the lock is taken, and see that it waits."""
+        asked = threading.Event()
+
+        def ask(argument):
+            if threading.current_thread().name == "waiter":
+                asked.set()
+
+        def run():
+            try:
+                return operation()
+            finally:
+                asked.set()  # so that one that never asks for the lock does not hang the test
+
+        self.before_each("fcntl.flock", ask)
+        thread, outcome = self.start("waiter", run)
+        self.assertTrue(asked.wait(10))
+        # It cannot end while the lock is taken, so only one that ignores the lock
+        # is over within this time.
+        thread.join(0.5)
+        self.assertTrue(thread.is_alive(), f"did not wait for the lock: {outcome}")
+        return thread, outcome
+
+    @contextlib.contextmanager
+    def lock_taken(self):
+        """Hold the lock as another command would."""
+        self.config.state.mkdir(parents=True, exist_ok=True)
+        with (self.config.state / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def test_two_applies_at_once_leave_two_complete_records(self):
+        saga = self.prepare_apply()
+        film = self.prepare_apply(download="Film.mkv", skipped=[],
+                                  **only(FILM, tmdb_id=33333, files=[{"source": "Film.mkv"}]))
+        # Stopped with its batch id chosen and its record not yet in place.
+        release, first, first_outcome = self.stop_at("os.rename", saga)
+        second, second_outcome = self.start_waiter(film)
+        release.set()
+        first.join(10)
+        second.join(10)
+        batches = organize.load_batches(self.config)
+        self.assertEqual(batches, [*first_outcome, *second_outcome])
+        self.assertEqual([(batch.status, len(batch.links)) for batch in batches],
+                         [("applied", 5), ("applied", 1)])
+
+    def test_an_apply_that_waits_does_not_take_the_running_one_for_interrupted(self):
+        apply = self.prepare_apply()
+        release, first, _ = self.stop_at("os.link", apply)  # its record says applying
+        second, outcome = self.start_waiter(apply)
+        release.set()
+        first.join(10)
+        second.join(10)
+        [again] = outcome
+        self.assertIsInstance(again, organize.Batch, again)
+        self.assertEqual(again.links, ())
+        self.assertEqual(self.statuses(), ["applied"])
+
+    def test_undo_reads_the_batch_once_it_has_the_lock(self):
+        batch = self.apply()
+        with self.lock_taken():
+            thread, outcome = self.start_waiter(
+                lambda: organize.undo_batch(batch.id, self.config))
+            self.set_status(batch.id, "undone")  # as whoever holds the lock might
+        thread.join(10)
+        self.assertIn("already undone", str(outcome[0]))
+        for record in batch.links:
+            self.assertTrue(os.path.exists(record.destination))
+
+    def test_ignoring_keeps_what_was_ignored_while_it_waited(self):
+        path = self.config.state / "ignored.json"
+        with self.lock_taken():
+            thread, outcome = self.start_waiter(
+                lambda: organize.set_ignored(PLAN["download"], True, self.config))
+            path.write_text(json.dumps(["Film.mkv"]), encoding="utf-8")
+        thread.join(10)
+        self.assertEqual(outcome, [None])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                         ["Film.mkv", PLAN["download"]])
+
+    def test_list_does_not_wait_for_the_lock(self):
+        with self.lock_taken():
+            thread, outcome = self.start("list", lambda: organize.list_downloads(self.config))
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual([download.state for download in outcome[0]], ["ready", "ready"])
+
+
+class EntryPointTest(DownloadSandbox):
+    def run_script(self, *argv) -> subprocess.CompletedProcess:
+        # HOME is the sandbox, which is also the working folder. Calling it "." keeps
+        # the socket's path short enough, and nothing can reach the real rtorrent.
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *argv],
+                              env={**os.environ, "HOME": "."}, capture_output=True,
+                              encoding="utf-8", timeout=60)
+
+    def test_the_script_lists_the_downloads_of_the_home_folder(self):
+        link = self.home / ".config/rtorrent/socket"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../../rt.sock")
+        ran = self.run_script("list")
+        self.assertEqual((ran.returncode, ran.stdout, ran.stderr),
+                         (0, f"ready        {PLAN['download']}\n", ""))
+
+    def test_the_exit_status_reaches_the_shell(self):
+        ran = self.run_script("undo", "20261227-093000")
+        self.assertEqual((ran.returncode, ran.stdout), (1, ""))
+        self.assertEqual(ran.stderr, "error: there is no batch '20261227-093000'\n")
+        self.assertEqual(self.run_script().returncode, 2)
+        self.assertEqual(self.run_script("--help").returncode, 0)
+
+
 if __name__ == "__main__":
+    # A failure message can hold a file name that is not text.
+    sys.stdout.reconfigure(errors="backslashreplace")
     unittest.main(testRunner=unittest.TextTestRunner(stream=sys.stdout))

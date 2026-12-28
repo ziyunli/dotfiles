@@ -6,14 +6,19 @@ destination.
 """
 from __future__ import annotations
 
+import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import socket
+import sys
 import time
+import unicodedata
 import xmlrpc.client
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -29,6 +34,11 @@ BATCH_STATUSES = ("applying", "applied", "undone")
 # keeping a file are written for the owner.
 REMOVED, GONE = "removed", "gone"
 CHANGED, LAST_COPY = "changed since it was linked", "this is the last copy"
+# Downloads in these states need nothing more, so list leaves them out unless asked.
+HANDLED_STATES = ("organized", "ignored")
+# Unicode categories of characters that are invisible or move the cursor: controls,
+# formatting, surrogates, private use, unassigned, line and paragraph separators.
+ESCAPED_CATEGORIES = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
 
 
 class OrganizeError(Exception):
@@ -120,6 +130,13 @@ class Batch:
     created_dirs: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Download:
+    name: str  # a top-level entry of the downloads folder
+    state: str  # ignored, organized, ready, unfinished or untracked
+    batch: str | None  # the latest batch of this download that is still applied
+
+
 def clean_title(text: str) -> str:
     """The title as it can appear in a library file name."""
     return " ".join(re.sub(r'[<>:"/\\|?*]', " ", text).split())
@@ -161,7 +178,8 @@ def _number(value, where, minimum) -> int:
 def _relative_path(value, where) -> str:
     """A path that cannot lead outside the folder it is relative to."""
     if any(part in ("", ".", "..") for part in _text(value, where).split("/")):
-        raise OrganizeError(f"{where} must be a plain relative path, not {value!r}")
+        # Quoted by hand, because repr spells out characters that real names hold.
+        raise OrganizeError(f"{where} must be a plain relative path, not '{value}'")
     return value
 
 
@@ -247,7 +265,7 @@ def load_plan(path: Path) -> Plan:
     fields = _fields(data, "plan", ("download", "titles", "skipped", "questions", "allow_untracked"))
     download = _relative_path(fields["download"], "download")
     if "/" in download:
-        raise OrganizeError(f"download must be one entry of the downloads folder, not {download!r}")
+        raise OrganizeError(f"download must be one entry of the downloads folder, not '{download}'")
     allow_untracked = fields["allow_untracked"]
     if not isinstance(allow_untracked, bool):
         raise OrganizeError("allow_untracked must be true or false")
@@ -318,10 +336,17 @@ def read_torrents(socket_path: Path) -> list[Torrent]:
         raise OrganizeError(f"cannot reach rtorrent at {socket_path}: {error}") from error
     try:
         (rows,), _ = xmlrpc.client.loads(reply.partition(b"\r\n\r\n")[2])
-        # d.base_path would be the path itself, but it is empty for stopped torrents.
-        return [Torrent(Path(directory) if multi_file else Path(directory, name), bool(complete))
-                for complete, multi_file, directory, name in rows]
-    except (ExpatError, xmlrpc.client.Error, TypeError, ValueError) as error:
+        torrents = []
+        for complete, multi_file, directory, name in rows:
+            # Checked, because anything else, the text "0" included, could read as complete.
+            if type(complete) is not int or complete not in (0, 1):
+                raise ValueError(f"d.complete is {complete!r}, not 0 or 1")
+            # d.base_path would be the path itself, but it is empty for stopped torrents.
+            path = Path(directory) if multi_file else Path(directory, name)
+            torrents.append(Torrent(path, bool(complete)))
+        return torrents
+    # LookupError, because the parser raises IndexError on some malformed replies.
+    except (ExpatError, xmlrpc.client.Error, LookupError, TypeError, ValueError) as error:
         raise OrganizeError(f"cannot understand the reply from rtorrent: {error!r}") from error
 
 
@@ -466,17 +491,25 @@ def _other_library_problems(plan: Plan, config: Config) -> list[str]:
     return problems
 
 
+def _interrupted_batch(download: str, config: Config) -> str | None:
+    """The id of a batch of this download that never finished, if there is one."""
+    return next((batch.id for batch in load_batches(config)
+                 if batch.download == download and batch.status == "applying"), None)
+
+
+def _interrupted_problem(download: str, batch_id: str) -> str:
+    return f"an earlier run on {download} was interrupted; undo batch {batch_id} first"
+
+
 def check_plan(plan: Plan, config: Config) -> list[str]:
     """Why the plan is not safe to apply, one line per problem. Empty when it is safe."""
     # Read first, so that nothing is said about a plan while rtorrent is out of reach.
     torrents = read_torrents(config.rtorrent_socket)
     problems = [f"open question: {question}" for question in plan.questions]
     # Refused, because undoing that run afterwards would take away links made now.
-    interrupted = next((batch.id for batch in load_batches(config)
-                        if batch.download == plan.download and batch.status == "applying"), None)
+    interrupted = _interrupted_batch(plan.download, config)
     if interrupted:
-        problems.append(f"an earlier run on {plan.download} was interrupted; "
-                        f"undo batch {interrupted} first")
+        problems.append(_interrupted_problem(plan.download, interrupted))
     download = config.downloads / plan.download
     # Either of these makes any complaint about the files in the download noise.
     if not download.exists():
@@ -532,20 +565,32 @@ def _new_batch_id(config: Config) -> str:
     return batch_id
 
 
-def _save_batch(batch: Batch, config: Config) -> None:
-    """Put a batch's record in place in one step, so a killed run cannot leave half of one."""
-    record = asdict(batch)
-    del record["id"]  # the file's name holds it
-    path = _record_path(batch.id, config)
+def _write_json(path: Path, value) -> None:
+    """Put a file in place in one step, so a killed run cannot leave half of one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     draft = path.with_suffix(".tmp")
     with draft.open("w", encoding="utf-8") as file:
-        json.dump(record, file, indent=2)
-        # On disk before it takes the record's place, or a power cut could leave
-        # the record empty.
+        json.dump(value, file, indent=2)
+        # On disk before it takes the old file's place, or a power cut could leave
+        # the file empty.
         file.flush()
         os.fsync(file.fileno())
     os.replace(draft, path)
+
+
+def _save_batch(batch: Batch, config: Config) -> None:
+    record = asdict(batch)
+    del record["id"]  # the file's name holds it
+    _write_json(_record_path(batch.id, config), record)
+
+
+@contextlib.contextmanager
+def _locked(config: Config) -> Iterator[None]:
+    """Wait for any other command that changes the saved state, and hold off the next."""
+    config.state.mkdir(parents=True, exist_ok=True)
+    with (config.state / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # closing the file releases it
+        yield
 
 
 def _link_record(value, where) -> LinkRecord:
@@ -626,50 +671,52 @@ def _record_of(link: Link) -> LinkRecord:
 
 def apply_plan(plan: Plan, config: Config, code: str) -> Batch:
     """Apply a plan that is safe and as it was reviewed, making all of its links or none."""
-    links = plan_links(plan, config)
-    if code != review_code(plan, links):
-        raise OrganizeError("the plan or its files changed since it was reviewed; review it again")
-    problems = check_plan(plan, config)
-    if problems:
-        raise OrganizeError("; ".join(problems))
+    with _locked(config):
+        links = plan_links(plan, config)
+        if code != review_code(plan, links):
+            raise OrganizeError("the plan or its files changed since it was reviewed; "
+                                "review it again")
+        problems = check_plan(plan, config)
+        if problems:
+            raise OrganizeError("; ".join(problems))
 
-    new = [link for link in links if not _is_done(link)]
-    records = tuple(_record_of(link) for link in new)
-    # In path order, a folder comes before the folders inside it.
-    folders = sorted({folder for link in new for folder in link.destination.parents
-                      if not folder.exists()})
-    batch = Batch(_new_batch_id(config), plan.download, "applying", records,
-                  tuple(str(folder) for folder in folders))
-    if not records and any(earlier.download == plan.download and earlier.status == "applied"
-                           for earlier in load_batches(config)):
-        # Recording it would leave the download applied after the batch that linked is undone.
+        new = [link for link in links if not _is_done(link)]
+        records = tuple(_record_of(link) for link in new)
+        # In path order, a folder comes before the folders inside it.
+        folders = sorted({folder for link in new for folder in link.destination.parents
+                          if not folder.exists()})
+        batch = Batch(_new_batch_id(config), plan.download, "applying", records,
+                      tuple(str(folder) for folder in folders))
+        if not records and any(earlier.download == plan.download and earlier.status == "applied"
+                               for earlier in load_batches(config)):
+            # Recording it would leave the download applied after the batch that linked is undone.
+            return replace(batch, status="applied")
+        # On record before anything is made, so that a run killed part way can be undone.
+        _save_batch(batch, config)
+
+        made_folders, made_links = [], []
+        try:
+            for folder in folders:
+                with _noting(made_folders, folder):
+                    folder.mkdir()
+            for record in records:
+                with _noting(made_links, record):
+                    os.link(record.source, record.destination)
+            _save_batch(replace(batch, status="applied"), config)
+        except BaseException:
+            # The interrupt may have landed just after the batch was recorded as applied.
+            # Saved apart from the rollback, which must go ahead even if this fails.
+            with contextlib.suppress(OSError):
+                _save_batch(batch, config)
+            # A rollback that cannot finish, or that has to keep a last copy, leaves
+            # the record for undo to work from.
+            with contextlib.suppress(OSError):
+                outcomes = [_remove_link(record) for record in made_links]
+                _remove_empty_folders(made_folders)
+                if LAST_COPY not in outcomes:
+                    _record_path(batch.id, config).unlink()
+            raise
         return replace(batch, status="applied")
-    # On record before anything is made, so that a run killed part way can be undone.
-    _save_batch(batch, config)
-
-    made_folders, made_links = [], []
-    try:
-        for folder in folders:
-            with _noting(made_folders, folder):
-                folder.mkdir()
-        for record in records:
-            with _noting(made_links, record):
-                os.link(record.source, record.destination)
-        _save_batch(replace(batch, status="applied"), config)
-    except BaseException:
-        # The interrupt may have landed just after the batch was recorded as applied.
-        # Saved apart from the rollback, which must go ahead even if this fails.
-        with contextlib.suppress(OSError):
-            _save_batch(batch, config)
-        # A rollback that cannot finish, or that has to keep a last copy, leaves
-        # the record for undo to work from.
-        with contextlib.suppress(OSError):
-            outcomes = [_remove_link(record) for record in made_links]
-            _remove_empty_folders(made_folders)
-            if LAST_COPY not in outcomes:
-                _record_path(batch.id, config).unlink()
-        raise
-    return replace(batch, status="applied")
 
 
 def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str]]:
@@ -677,18 +724,191 @@ def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str]]:
 
     Returns the files removed, and those kept with the reason for each.
     """
-    batch = next((batch for batch in load_batches(config) if batch.id == batch_id), None)
-    if batch is None:
-        raise OrganizeError(f"there is no batch {batch_id!r}")
-    if batch.status == "undone":
-        raise OrganizeError(f"batch {batch_id} is already undone")
-    removed, kept = [], []
-    for record in batch.links:
-        outcome = _remove_link(record)
-        if outcome == REMOVED:
-            removed.append(record.destination)
-        elif outcome != GONE:
-            kept.append(f"{record.destination}: {outcome}")
-    _remove_empty_folders(Path(folder) for folder in batch.created_dirs)
-    _save_batch(replace(batch, status="undone"), config)
-    return removed, kept
+    with _locked(config):
+        batch = next((batch for batch in load_batches(config) if batch.id == batch_id), None)
+        if batch is None:
+            raise OrganizeError(f"there is no batch {batch_id!r}")
+        if batch.status == "undone":
+            raise OrganizeError(f"batch {batch_id} is already undone")
+        removed, kept = [], []
+        for record in batch.links:
+            outcome = _remove_link(record)
+            if outcome == REMOVED:
+                removed.append(record.destination)
+            elif outcome != GONE:
+                kept.append(f"{record.destination}: {outcome}")
+        _remove_empty_folders(Path(folder) for folder in batch.created_dirs)
+        _save_batch(replace(batch, status="undone"), config)
+        return removed, kept
+
+
+def _ignored_path(config: Config) -> Path:
+    return config.state / "ignored.json"
+
+
+def _load_ignored(config: Config) -> set[str]:
+    """The names of the downloads the owner does not want added."""
+    path = _ignored_path(config)
+    try:
+        names = json.loads(path.read_text(encoding="utf-8"))
+        return {_text(name, where) for name, where in _items(names, "ignored")}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, OrganizeError) as error:
+        raise OrganizeError(f"cannot use the list of ignored downloads {path}: {error}") from error
+
+
+def set_ignored(name: str, ignored: bool, config: Config) -> None:
+    """Put a download on the list of those to leave alone, or take it off."""
+    with _locked(config):
+        names = _load_ignored(config)
+        if ignored:
+            if name not in os.listdir(config.downloads):
+                raise OrganizeError(f"there is no download named {name} in the downloads folder")
+            names.add(name)
+        elif name in names:
+            names.remove(name)
+        else:
+            raise OrganizeError(f"{name} is not ignored")
+        _write_json(_ignored_path(config), sorted(names))
+
+
+def list_downloads(config: Config) -> list[Download]:
+    """What state everything in the downloads folder is in, sorted by name."""
+    torrents = read_torrents(config.rtorrent_socket)
+    ignored = _load_ignored(config)
+    # Batches come oldest first, so the latest one of each download is what stays.
+    applied = {batch.download: batch.id
+               for batch in load_batches(config) if batch.status == "applied"}
+    downloads = []
+    for name in sorted(os.listdir(config.downloads)):
+        # Magnet links leave these files behind.
+        if name.endswith(".meta") and (config.downloads / name).is_file():
+            continue
+        if name in ignored:
+            state = "ignored"
+        elif name in applied:
+            state = "organized"
+        else:
+            state = torrent_state(name, config, torrents)
+            if state == "complete":
+                state = "ready"
+        downloads.append(Download(name, state, applied.get(name)))
+    return downloads
+
+
+def _printable(text: str) -> str:
+    """The text with invisible and control characters spelled out, as in \\x1b or \\u202e.
+
+    Names come from strangers, and could otherwise drive the terminal, fake extra
+    lines or disguise what a file is called.
+    """
+    return "".join(ascii(character)[1:-1]
+                   if unicodedata.category(character) in ESCAPED_CATEGORIES else character
+                   for character in text)
+
+
+def _describe(error: Exception) -> str:
+    """The message of an error, with any file names in it left as they are."""
+    # An OSError's own message writes names as Python literals, which spells out
+    # characters such as the wide space of Chinese and Japanese names.
+    if isinstance(error, OSError) and error.filename is not None:
+        names = [str(name) for name in (error.filename, error.filename2) if name is not None]
+        return f"{error.strerror}: {' -> '.join(names)}"
+    return str(error)
+
+
+def _undo_command(batch_id: str) -> str:
+    return f"organize.py undo {batch_id}"
+
+
+def _run_list(args: argparse.Namespace, config: Config) -> None:
+    downloads = list_downloads(config)
+    for download in downloads:
+        if args.all or download.state not in HANDLED_STATES:
+            batch = f"  (batch {download.batch})" if download.batch else ""
+            print(_printable(f"{download.state:<11}  {download.name}{batch}"))
+    for batch in load_batches(config):
+        if batch.status == "applying":
+            print(_printable(f"interrupted  {batch.download}  (batch {batch.id}, "
+                             f"to undo: {_undo_command(batch.id)})"))
+    if not args.all:
+        counts = Counter(download.state for download in downloads)
+        hidden = ", ".join(f"{counts[state]} {state}" for state in HANDLED_STATES if counts[state])
+        if hidden:
+            print(f"{hidden} (--all to show)")
+
+
+def _run_apply(args: argparse.Namespace, config: Config) -> None:
+    plan = load_plan(args.plan)
+    try:
+        batch = apply_plan(plan, config, args.code)
+    except (OrganizeError, OSError) as error:
+        left = _interrupted_batch(plan.download, config)
+        if left is None or _interrupted_problem(plan.download, left) in str(error):
+            raise
+        raise OrganizeError(f"{_describe(error)}; batch {left} was interrupted, "
+                            f"to undo: {_undo_command(left)}") from error
+    if not batch.links:
+        # There may be no record under this id, and there is nothing to undo.
+        print("nothing new to link")
+        return
+    print(f"files linked: {len(batch.links)} (batch {batch.id})")
+    print(f"to undo: {_undo_command(batch.id)}")
+
+
+def _run_undo(args: argparse.Namespace, config: Config) -> None:
+    removed, kept = undo_batch(args.batch, config)
+    print(f"files removed: {len(removed)}")
+    for line in kept:
+        print(_printable(f"kept {line}"))
+
+
+def _run_ignore(args: argparse.Namespace, config: Config) -> None:
+    ignored = args.command == "ignore"
+    set_ignored(args.name, ignored, config)
+    print(_printable(f"{'ignored' if ignored else 'no longer ignored'}: {args.name}"))
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str):
+        # A usage message can repeat a name, such as one typed without quotes.
+        super().error(_printable(message))
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _Parser(prog="organize.py", description=__doc__)
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
+
+    def command(name, run, summary):
+        subparser = commands.add_parser(name, help=summary, description=summary)
+        subparser.set_defaults(run=run)
+        return subparser
+
+    listing = command("list", _run_list, "show the downloads that still need organizing")
+    listing.add_argument("--all", action="store_true", help="show organized and ignored ones too")
+    applying = command("apply", _run_apply, "link the files of a reviewed plan into the library")
+    applying.add_argument("plan", metavar="PLAN", type=Path, help="the plan file")
+    applying.add_argument("code", metavar="CODE", help="the code that came with its review")
+    undoing = command("undo", _run_undo, "take a batch's links out of the library")
+    undoing.add_argument("batch", metavar="BATCH", help="the batch id")
+    for name, summary in (("ignore", "leave a download out of the list"),
+                          ("unignore", "list an ignored download again")):
+        command(name, _run_ignore, summary).add_argument(
+            "name", metavar="NAME", help="its name in the downloads folder")
+    return parser
+
+
+def main(argv: list[str], config: Config | None = None) -> int:
+    """Run one command: 0 when it works, 1 on a problem. argparse exits with 2 on misuse."""
+    args = _parser().parse_args(argv)
+    try:
+        args.run(args, config or Config.from_home(Path.home()))
+    except (OrganizeError, OSError) as error:
+        print(_printable(f"error: {_describe(error)}"), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
