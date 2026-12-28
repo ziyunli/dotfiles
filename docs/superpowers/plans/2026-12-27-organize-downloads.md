@@ -419,7 +419,7 @@ The body holds, in this order:
 - [ ] **Step 4: Update `README.md`:** what the skill does, the token setup from the spec, and how to undo a batch.
 - [ ] **Step 5: Run `./run-tests.sh`.** Expected: 8 passed, 0 failed.
 - [ ] **Step 6: Commit** `feat: add the organize-downloads skill`.
-- [ ] **Step 7: Install.** Ask the owner first. Save the output of `find ~ -maxdepth 6 -type l -lname '*/.dotfiles/*' | sort`, run `./install.sh`, then compare. Expected: only the two new skill links are added. (`DRY_RUN=1` lists every link, including existing ones, so it does not show what would change.)
+- [ ] **Step 7: Install.** Ask the owner first. Save the output of `find ~/ -maxdepth 6 -type l -lname '*/.dotfiles/*' | sort`, run `./install.sh`, then compare. Expected: only the two new skill links are added. (`DRY_RUN=1` lists every link, including existing ones, so it does not show what would change.)
 - [ ] **Step 8: Read-only check on the real machine.** Run `list` and compare it with rtorrent. Expected: the unfinished torrent shows as `unfinished`.
 - [ ] **Step 9: First real run, with the owner.** Needs the TMDB token. The owner picks one finished series and one film, reviews and approves each. Then check:
   - sources and library files share inodes
