@@ -25,6 +25,10 @@ VIDEO_EXTENSIONS = frozenset(".mkv .mp4 .m4v .avi .mov .ts .m2ts .webm .wmv".spl
 # Everything a plan must either link or skip: video, subtitles and external audio.
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | frozenset(".ass .ssa .srt .vtt .sub .idx .sup .mka".split())
 BATCH_STATUSES = ("applying", "applied", "undone")
+# What became of a recorded link when it was to be removed. The two reasons for
+# keeping a file are written for the owner.
+REMOVED, GONE = "removed", "gone"
+CHANGED, LAST_COPY = "changed since it was linked", "this is the last copy"
 
 
 class OrganizeError(Exception):
@@ -579,13 +583,13 @@ def load_batches(config: Config) -> list[Batch]:
 
 
 @contextlib.contextmanager
-def _noting(made: list[Path], path: Path) -> Iterator[None]:
-    """Note a path before it is made, so that an interrupt cannot leave it unnoted."""
-    made.append(path)
+def _noting(made: list, item: Path | LinkRecord) -> Iterator[None]:
+    """Note a folder or link before making it, so that an interrupt cannot leave it unnoted."""
+    made.append(item)
     try:
         yield
     except OSError:
-        made.pop()  # it was not made, so whatever is at the path is someone else's
+        made.pop()  # it was not made, so whatever is in its place is someone else's
         raise
 
 
@@ -595,6 +599,21 @@ def _remove_empty_folders(folders: Iterable[Path]) -> None:
     for folder in sorted(folders, reverse=True):
         if folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()):
             folder.rmdir()
+
+
+def _remove_link(record: LinkRecord) -> str:
+    """Remove a recorded link, unless something else is there now or it is the last copy."""
+    destination = Path(record.destination)
+    try:
+        found = destination.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return GONE
+    if found.st_ino != record.inode:
+        return CHANGED
+    if found.st_nlink < 2:
+        return LAST_COPY
+    destination.unlink()
+    return REMOVED
 
 
 def _record_of(link: Link) -> LinkRecord:
@@ -634,20 +653,23 @@ def apply_plan(plan: Plan, config: Config, code: str) -> Batch:
             with _noting(made_folders, folder):
                 folder.mkdir()
         for record in records:
-            destination = Path(record.destination)
-            with _noting(made_links, destination):
-                os.link(record.source, destination)
-        batch = replace(batch, status="applied")
-        _save_batch(batch, config)
+            with _noting(made_links, record):
+                os.link(record.source, record.destination)
+        _save_batch(replace(batch, status="applied"), config)
     except BaseException:
-        # A rollback that cannot finish leaves the record, for undo to work from.
+        # The interrupt may have landed just after the batch was recorded as applied.
+        # Saved apart from the rollback, which must go ahead even if this fails.
         with contextlib.suppress(OSError):
-            for destination in made_links:
-                destination.unlink(missing_ok=True)
+            _save_batch(batch, config)
+        # A rollback that cannot finish, or that has to keep a last copy, leaves
+        # the record for undo to work from.
+        with contextlib.suppress(OSError):
+            outcomes = [_remove_link(record) for record in made_links]
             _remove_empty_folders(made_folders)
-            _record_path(batch.id, config).unlink()
+            if LAST_COPY not in outcomes:
+                _record_path(batch.id, config).unlink()
         raise
-    return batch
+    return replace(batch, status="applied")
 
 
 def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str]]:
@@ -662,18 +684,11 @@ def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str]]:
         raise OrganizeError(f"batch {batch_id} is already undone")
     removed, kept = [], []
     for record in batch.links:
-        destination = Path(record.destination)
-        try:
-            found = destination.lstat()
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        if found.st_ino != record.inode:
-            kept.append(f"{destination}: changed since it was linked")
-        elif found.st_nlink < 2:
-            kept.append(f"{destination}: this is the last copy")
-        else:
-            destination.unlink()
+        outcome = _remove_link(record)
+        if outcome == REMOVED:
             removed.append(record.destination)
+        elif outcome != GONE:
+            kept.append(f"{record.destination}: {outcome}")
     _remove_empty_folders(Path(folder) for folder in batch.created_dirs)
     _save_batch(replace(batch, status="undone"), config)
     return removed, kept

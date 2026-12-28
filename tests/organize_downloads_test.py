@@ -928,6 +928,113 @@ class RollbackTest(ApplySandbox):
         self.assertEqual(self.library_files(), [FILM_FOLDER, SAGA_LINKS[-1]])
         self.assertEqual(organize.load_batches(self.config), [])
 
+    def test_a_link_someone_else_made_first_survives(self):
+        film = self.home / "watch" / SAGA_LINKS[-1]
+
+        def someone_else(destination):
+            if destination == film:
+                BEFORE["os.link"].clear()
+                os.link(self.saga / "Afterglow.mkv", film)
+
+        self.before_each("os.link", someone_else)
+        with self.assertRaises(FileExistsError):
+            self.apply()
+        self.assertEqual(self.library_files(), [FILM_FOLDER, SAGA_LINKS[-1]])
+        self.assertEqual(organize.load_batches(self.config), [])
+
+    def test_ctrl_c_spares_a_file_that_appeared_where_a_link_was_about_to_go(self):
+        film = self.home / "watch" / SAGA_LINKS[-1]
+
+        def appear_then_interrupt(destination):
+            if destination == film:
+                film.write_bytes(b"theirs")
+                raise KeyboardInterrupt
+
+        self.before_each("os.link", appear_then_interrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply()
+        self.assertEqual(film.read_bytes(), b"theirs")
+        self.assertEqual(self.library_files(), [FILM_FOLDER, SAGA_LINKS[-1]])
+        self.assertEqual(organize.load_batches(self.config), [])
+
+    def test_a_file_that_replaced_a_link_survives_the_rollback(self):
+        first = self.home / "watch" / SAGA_LINKS[0]
+        film = self.home / "watch" / SAGA_LINKS[-1]
+
+        def replace_the_first_then_break_the_last(destination):
+            if destination == film:
+                first.unlink()
+                first.write_bytes(b"theirs")
+                (self.saga / "Afterglow.mkv").unlink()
+
+        self.before_each("os.link", replace_the_first_then_break_the_last)
+        with self.assertRaises(FileNotFoundError):
+            self.apply()
+        self.assertEqual(first.read_bytes(), b"theirs")
+        self.assertEqual(self.library_files(),
+                         [SAGA_FOLDER, f"{SAGA_FOLDER}/Season 01", SAGA_LINKS[0]])
+        # The file is not the run's, so there is nothing left for the record to undo.
+        self.assertEqual(organize.load_batches(self.config), [])
+
+    def test_links_that_become_the_last_copies_are_kept_for_undo_to_report(self):
+        film = self.home / "watch" / SAGA_LINKS[-1]
+        made = [self.home / "watch" / name for name in SAGA_LINKS[:-1]]
+
+        def delete_the_download(destination):
+            if destination == film:
+                shutil.rmtree(self.saga)
+
+        self.before_each("os.link", delete_the_download)
+        with self.assertRaises(FileNotFoundError):
+            self.apply()
+        for path in made:
+            self.assertEqual(path.read_bytes(), b"data")
+        [batch] = organize.load_batches(self.config)
+        self.assertEqual(batch.status, "applying")
+
+        removed, kept = organize.undo_batch(batch.id, self.config)
+        self.assertEqual(removed, [])
+        self.assertEqual(kept, [f"{path}: this is the last copy" for path in made])
+        for path in made:
+            self.assertTrue(path.is_file())
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_last_copies_kept_after_the_batch_was_marked_applied_leave_it_interrupted(self):
+        replaced = []
+
+        def interrupt(frame, event, function):
+            if event == "c_return" and function is os.replace:
+                replaced.append(function)
+                if len(replaced) == 2:  # the batch has just been recorded as applied
+                    shutil.rmtree(self.saga)
+                    raise KeyboardInterrupt
+
+        self.addCleanup(sys.setprofile, None)
+        with self.assertRaises(KeyboardInterrupt):
+            sys.setprofile(interrupt)
+            self.apply()
+        self.assertEqual(self.statuses(), ["applying"])
+        for name in SAGA_LINKS:
+            self.assertTrue((self.home / "watch" / name).is_file())
+
+    def test_rollback_goes_ahead_when_the_batch_cannot_be_marked_again(self):
+        saves = []
+
+        def fail_the_second_save(destination):
+            saves.append(destination)
+            if len(saves) == 2:  # the first put the batch on record
+                raise OSError("no room to save")
+
+        def break_the_last_link(destination):
+            if destination == self.home / "watch" / SAGA_LINKS[-1]:
+                (self.saga / "Afterglow.mkv").unlink()
+
+        self.before_each("os.rename", fail_the_second_save)
+        self.before_each("os.link", break_the_last_link)
+        with self.assertRaises(FileNotFoundError):
+            self.apply()
+        self.assert_nothing_applied()
+
     def test_ctrl_c_before_a_link_removes_everything_from_this_run(self):
         def interrupt(destination):
             if destination.name == "S01E02-E03.mkv":
