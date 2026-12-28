@@ -4,12 +4,22 @@ A JSON plan holds facts about each file: title, year, TMDB ID, season and
 episode. The library paths are worked out here, so a plan never names a
 destination.
 """
+from __future__ import annotations
+
 import json
+import os
 import re
+import socket
+import xmlrpc.client
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 LIBRARY_KINDS = ("anime", "shows", "movies")
+SERIES_KINDS = ("anime", "shows")  # both number their titles with TMDB's series IDs
+VIDEO_EXTENSIONS = frozenset(".mkv .mp4 .m4v .avi .mov .ts .m2ts .webm .wmv".split())
+# Everything a plan must either link or skip: video, subtitles and external audio.
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | frozenset(".ass .ssa .srt .vtt .sub .idx .sup .mka".split())
 
 
 class OrganizeError(Exception):
@@ -75,6 +85,12 @@ class Link:
     destination: Path
     title: Title
     file: MediaFile
+
+
+@dataclass(frozen=True)
+class Torrent:
+    path: Path  # the file or folder that holds its data
+    complete: bool
 
 
 def clean_title(text: str) -> str:
@@ -174,6 +190,21 @@ def _skip(value, where) -> Skip:
     )
 
 
+def _titles(value) -> tuple[Title, ...]:
+    """The plan's titles, each listed once."""
+    titles = []
+    listed = set()
+    for item, name in _items(value, "titles"):
+        title = _title(item, name)
+        # Listing one twice would change its folder's name once the folder exists.
+        if (title.kind, title.tmdb_id) in listed:
+            raise OrganizeError(f"{name}.tmdb_id {title.tmdb_id} is already listed under "
+                                f"{title.kind}; put all its files in one title")
+        listed.add((title.kind, title.tmdb_id))
+        titles.append(title)
+    return tuple(titles)
+
+
 def load_plan(path: Path) -> Plan:
     """Read a plan file, refusing anything that is not a well-formed plan."""
     try:
@@ -192,7 +223,7 @@ def load_plan(path: Path) -> Plan:
         raise OrganizeError("allow_untracked must be true or false")
     return Plan(
         download=download,
-        titles=tuple(_title(item, name) for item, name in _items(fields["titles"], "titles")),
+        titles=_titles(fields["titles"]),
         skipped=tuple(_skip(item, name) for item, name in _items(fields["skipped"], "skipped")),
         questions=tuple(_text(item, name)
                         for item, name in _items(fields["questions"], "questions")),
@@ -200,13 +231,19 @@ def load_plan(path: Path) -> Plan:
     )
 
 
-def _title_folder(library: Path, title: Title) -> str:
-    """The folder this title already has in the library, or the name for a new one."""
-    tag = f"[tmdbid-{title.tmdb_id}]"
+def _folder_with_id(library: Path, tmdb_id: int) -> str | None:
+    """The name of the library folder that carries this TMDB ID, if there is one."""
+    tag = f"[tmdbid-{tmdb_id}]"
     for entry in sorted(library.iterdir()):
         if tag in entry.name and entry.is_dir():
             return entry.name
-    return f"{clean_title(title.title)} ({title.year}) {tag}"
+    return None
+
+
+def _title_folder(library: Path, title: Title) -> str:
+    """The folder this title already has in the library, or the name for a new one."""
+    return (_folder_with_id(library, title.tmdb_id)
+            or f"{clean_title(title.title)} ({title.year}) [tmdbid-{title.tmdb_id}]")
 
 
 def _library_path(folder: str, file: MediaFile) -> Path:
@@ -233,3 +270,189 @@ def plan_links(plan: Plan, config: Config) -> list[Link]:
             source = download if is_download else download / file.source
             links.append(Link(source, library / _library_path(folder, file), title, file))
     return links
+
+
+def read_torrents(socket_path: Path) -> list[Torrent]:
+    """Every torrent rtorrent knows: where its data is and whether it has all of it."""
+    call = xmlrpc.client.dumps(
+        ("", "main", "d.complete=", "d.is_multi_file=", "d.directory=", "d.name="),
+        "d.multicall2").encode("utf-8")
+    header = b"CONTENT_LENGTH\x00%d\x00SCGI\x001\x00" % len(call)
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(20)
+            connection.connect(str(socket_path))
+            connection.sendall(b"%d:%s,%s" % (len(header), header, call))
+            reply = b"".join(iter(lambda: connection.recv(65536), b""))
+    except OSError as error:
+        raise OrganizeError(f"cannot reach rtorrent at {socket_path}: {error}") from error
+    try:
+        (rows,), _ = xmlrpc.client.loads(reply.partition(b"\r\n\r\n")[2])
+        # d.base_path would be the path itself, but it is empty for stopped torrents.
+        return [Torrent(Path(directory) if multi_file else Path(directory, name), bool(complete))
+                for complete, multi_file, directory, name in rows]
+    except (ExpatError, xmlrpc.client.Error, TypeError, ValueError) as error:
+        raise OrganizeError(f"cannot understand the reply from rtorrent: {error!r}") from error
+
+
+def torrent_state(name: str, config: Config, torrents: list[Torrent]) -> str:
+    """Whether the download of this name is complete, unfinished or untracked by rtorrent."""
+    # Resolved, because the home folder may itself be a symlink.
+    download = (config.downloads / name).resolve()
+    complete = [torrent.complete for torrent in torrents if torrent.path.resolve() == download]
+    if not complete:
+        return "untracked"
+    return "complete" if all(complete) else "unfinished"
+
+
+def _is_skipped(source: str, plan: Plan) -> bool:
+    return any(source.startswith(skipped) if skipped.endswith("/") else source == skipped
+               for skip in plan.skipped for skipped in skip.sources)
+
+
+def _media_in(download: Path) -> list[str]:
+    """Every video, subtitle and audio file of a download, as a plan would name it."""
+    if download.is_dir():
+        names = [path.relative_to(download).as_posix()
+                 for path in sorted(download.rglob("*")) if path.is_file()]
+    else:
+        names = [download.name]
+    return [name for name in names if Path(name).suffix.lower() in MEDIA_EXTENSIONS]
+
+
+def _coverage_problems(plan: Plan, download: Path) -> list[str]:
+    """Files the plan leaves out, and files it both plans and skips."""
+    planned = [file.source for title in plan.titles for file in title.files]
+    return ([f"{source} is both planned and skipped"
+             for source in planned if _is_skipped(source, plan)]
+            + [f"not in the plan: {source}" for source in _media_in(download)
+               if source not in planned and not _is_skipped(source, plan)])
+
+
+def _episodes(file: MediaFile) -> range:
+    """The episode numbers a file fills. A film has a single place to fill."""
+    if file.season is None:
+        return range(1)
+    return range(file.episode, (file.episode_end or file.episode) + 1)
+
+
+def _overlap(one: range, other: range) -> bool:
+    return max(one.start, other.start) < min(one.stop, other.stop)
+
+
+def _clash(one: Link, other: Link) -> bool:
+    """Whether two planned files would be the same file, episode or film in the library."""
+    if one.destination == other.destination:
+        return True
+    return (one.source.suffix.lower() in VIDEO_EXTENSIONS
+            and other.source.suffix.lower() in VIDEO_EXTENSIONS
+            and one.title == other.title
+            and one.file.season == other.file.season
+            and _overlap(_episodes(one.file), _episodes(other.file)))
+
+
+def _library_has_video(library: Path, link: Link) -> bool:
+    """Whether the library has a video for this episode or film, whatever its name."""
+    folder = library / link.destination.relative_to(library).parts[0]
+    if not folder.is_dir():
+        return False
+    if link.file.season is None:
+        # Videos in subfolders are trailers and extras, not the film.
+        return any(entry.suffix.lower() in VIDEO_EXTENSIONS for entry in folder.iterdir())
+    for entry in folder.rglob("*"):
+        numbers = re.search(r"S(\d+)E(\d+)(?:-?E(\d+))?", entry.name, re.IGNORECASE)
+        if numbers and entry.suffix.lower() in VIDEO_EXTENSIONS:
+            season, first, last = (int(number or 0) for number in numbers.groups())
+            if (season == link.file.season
+                    and _overlap(range(first, (last or first) + 1), _episodes(link.file))):
+                return True
+    return False
+
+
+def _source_problem(link: Link, download: Path) -> str | None:
+    """What is wrong with the file to link from, if anything. download is resolved."""
+    name = link.file.source
+    if link.source.suffix.lower() not in MEDIA_EXTENSIONS:
+        return f"{name} is not a video, subtitle or audio file"
+    if not link.source.resolve().is_relative_to(download):
+        return f"{name} leads outside the download"
+    if not link.source.is_file():
+        return f"missing from the download: {name}"
+    if link.source.stat().st_size == 0:
+        return f"{name} is empty"
+    return None
+
+
+def _destination_problem(link: Link, library: Path) -> str | None:
+    """What stops the file going to its place in the library, if anything."""
+    kind = link.title.kind
+    place = link.destination.relative_to(library)
+    # Checked first, because the filesystem refuses even to look up a longer name.
+    for part in place.parts:
+        if len(os.fsencode(part)) > 255:
+            return f"this name is too long for the filesystem: {part}"
+    if not link.destination.parent.resolve().is_relative_to(library.resolve()):
+        return f"{place.parent} leads outside the {kind} library"
+    if os.path.lexists(link.destination):
+        # A hardlink of the source is already done. A symlink to it is not.
+        if os.path.samestat(link.destination.lstat(), link.source.stat()):
+            return None
+        return f"{kind}/{place} already exists and is a different file"
+    if link.source.suffix.lower() in VIDEO_EXTENSIONS and _library_has_video(library, link):
+        return f"the library already has a video for {kind}/{place}"
+    existing = next(folder for folder in link.destination.parents if folder.exists())
+    if link.source.stat().st_dev != existing.stat().st_dev:
+        return f"the {kind} library is not on the same disk as the download"
+    return None
+
+
+def _other_library_problems(plan: Plan, config: Config) -> list[str]:
+    """Series the plan would split between the anime and shows libraries."""
+    problems = []
+    for title in plan.titles:
+        for kind in SERIES_KINDS:
+            library = config.libraries[kind]
+            if title.kind in SERIES_KINDS and kind != title.kind and library.is_dir():
+                folder = _folder_with_id(library, title.tmdb_id)
+                if folder:
+                    problems.append(f"{title.title} is already in {kind}, as {folder}")
+    return problems
+
+
+def check_plan(plan: Plan, config: Config) -> list[str]:
+    """Why the plan is not safe to apply, one line per problem. Empty when it is safe."""
+    # Read first, so that nothing is said about a plan while rtorrent is out of reach.
+    torrents = read_torrents(config.rtorrent_socket)
+    problems = [f"open question: {question}" for question in plan.questions]
+    download = config.downloads / plan.download
+    # Either of these makes any complaint about the files in the download noise.
+    if not download.exists():
+        return [*problems, f"missing from the downloads folder: {plan.download}"]
+    resolved = download.resolve()
+    if not resolved.is_relative_to(config.downloads.resolve()):
+        return [*problems, f"{plan.download} leads outside the downloads folder"]
+
+    state = torrent_state(plan.download, config, torrents)
+    if state == "unfinished":
+        problems.append(f"{plan.download} is not finished downloading")
+    elif state == "untracked" and not plan.allow_untracked:
+        problems.append(f"rtorrent does not know {plan.download}, so it may be incomplete")
+
+    missing = [f"the {title.kind} library is missing: {config.libraries[title.kind]}"
+               for title in plan.titles if not config.libraries[title.kind].is_dir()]
+    if missing:
+        # Without the library there are no destinations to check.
+        return list(dict.fromkeys(problems + missing))
+
+    problems += _other_library_problems(plan, config)
+    problems += _coverage_problems(plan, download)
+    links = plan_links(plan, config)
+    for index, link in enumerate(links):
+        problem = (_source_problem(link, resolved)
+                   or _destination_problem(link, config.libraries[link.title.kind]))
+        if problem:
+            problems.append(problem)
+        if any(_clash(link, earlier) for earlier in links[:index]):
+            problems.append(f"{link.file.source} puts the same thing in the library twice")
+    # One cause can stop several files, such as a season folder they all share.
+    return list(dict.fromkeys(problems))
