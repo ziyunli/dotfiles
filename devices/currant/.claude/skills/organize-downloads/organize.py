@@ -193,14 +193,17 @@ def _skip(value, where) -> Skip:
 def _titles(value) -> tuple[Title, ...]:
     """The plan's titles, each listed once."""
     titles = []
-    listed = set()
+    listed = {}  # the kind each title is listed under
     for item, name in _items(value, "titles"):
         title = _title(item, name)
-        # Listing one twice would change its folder's name once the folder exists.
-        if (title.kind, title.tmdb_id) in listed:
+        # anime and shows share TMDB's series IDs, while films are numbered apart.
+        # A series belongs in one library, and a title listed twice would change its
+        # folder's name once the folder exists.
+        key = (title.kind in SERIES_KINDS, title.tmdb_id)
+        if key in listed:
             raise OrganizeError(f"{name}.tmdb_id {title.tmdb_id} is already listed under "
-                                f"{title.kind}; put all its files in one title")
-        listed.add((title.kind, title.tmdb_id))
+                                f"{listed[key]}; put all its files in one title")
+        listed[key] = title.kind
         titles.append(title)
     return tuple(titles)
 
@@ -299,10 +302,14 @@ def torrent_state(name: str, config: Config, torrents: list[Torrent]) -> str:
     """Whether the download of this name is complete, unfinished or untracked by rtorrent."""
     # Resolved, because the home folder may itself be a symlink.
     download = (config.downloads / name).resolve()
-    complete = [torrent.complete for torrent in torrents if torrent.path.resolve() == download]
-    if not complete:
-        return "untracked"
-    return "complete" if all(complete) else "unfinished"
+    found = [(torrent.path.resolve(), torrent.complete) for torrent in torrents]
+    # A torrent further down may still be writing files that the download holds.
+    if any(not complete and path.is_relative_to(download) for path, complete in found):
+        return "unfinished"
+    # A finished one further down says nothing about the files around it.
+    if any(path == download for path, _ in found):
+        return "complete"
+    return "untracked"
 
 
 def _is_skipped(source: str, plan: Plan) -> bool:
@@ -342,7 +349,8 @@ def _overlap(one: range, other: range) -> bool:
 
 def _clash(one: Link, other: Link) -> bool:
     """Whether two planned files would be the same file, episode or film in the library."""
-    if one.destination == other.destination:
+    # A file holding several episodes is planned once, with episode_end.
+    if one.source == other.source or one.destination == other.destination:
         return True
     return (one.source.suffix.lower() in VIDEO_EXTENSIONS
             and other.source.suffix.lower() in VIDEO_EXTENSIONS

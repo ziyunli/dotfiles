@@ -302,6 +302,8 @@ class PlanFileTest(Sandbox):
             "allow_untracked as text": ({"allow_untracked": "false"}, "allow_untracked"),
             "question not text": ({"questions": [1]}, "questions[0]"),
             "same title twice": ({"titles": [SERIES, FILM, SERIES]}, "titles[2].tmdb_id"),
+            "series in both libraries": ({"titles": [SERIES, {**SERIES, "kind": "shows"}]},
+                                         "titles[1].tmdb_id"),
         }
         for case, (overrides, message) in cases.items():
             with self.subTest(case):
@@ -382,6 +384,22 @@ class TorrentStateTest(Sandbox):
         saga = self.config.downloads / "Saga"
         self.assertEqual(self.state((saga, True), (saga, False)), "unfinished")
 
+    def test_an_unfinished_torrent_inside_the_download_makes_it_unfinished(self):
+        saga = self.config.downloads / "Saga"
+        self.assertEqual(self.state((saga / "Extras", False)), "unfinished")
+        self.assertEqual(self.state((saga, True), (saga / "Season 2/Extras", False)), "unfinished")
+
+    def test_finished_torrents_inside_the_download_say_nothing_about_the_rest(self):
+        saga = self.config.downloads / "Saga"
+        self.assertEqual(self.state((saga / "Extras", True)), "untracked")
+        self.assertEqual(self.state((saga, True), (saga / "Extras", True)), "complete")
+
+    def test_a_neighbour_whose_name_starts_the_same_is_not_inside(self):
+        saga = self.config.downloads / "Saga"
+        neighbour = self.config.downloads / "Saga 2"
+        self.assertEqual(self.state((neighbour, False)), "untracked")
+        self.assertEqual(self.state((saga, True), (neighbour, False)), "complete")
+
     def test_paths_match_through_a_symlinked_home(self):
         (self.config.downloads / "Saga").mkdir(parents=True)
         (self.home / "alias").symlink_to(self.home)
@@ -441,6 +459,11 @@ class CheckDownloadTest(CheckSandbox):
 
     def test_an_unfinished_torrent_is_refused_even_when_untracked_is_allowed(self):
         self.add_saga(complete=False)
+        self.assert_problem("not finished", allow_untracked=True)
+
+    def test_an_unfinished_torrent_in_a_subfolder_is_refused(self):
+        self.add_saga(tracked=False)
+        self.add_download(f"{PLAN['download']}/SP", {"特典 01.mkv": b"data"}, complete=False)
         self.assert_problem("not finished", allow_untracked=True)
 
     def test_a_download_rtorrent_does_not_know_needs_allowing(self):
@@ -574,6 +597,19 @@ class CheckLibraryTest(CheckSandbox):
         ):
             with self.subTest(case):
                 self.assert_files_refused("twice", title, files)
+
+    def test_one_file_planned_twice_is_refused(self):
+        def episode(number):
+            return {"source": "a.mkv", "season": 1, "episode": number}
+
+        for case, files in (("two episodes", [episode(1), episode(2)]),
+                            ("one episode", [episode(1), episode(1)])):
+            with self.subTest(case):
+                self.assert_files_refused("twice", SERIES, files)
+        with self.subTest("a series and a film"):
+            self.add_download("both", {"a.mkv": b"data"})
+            self.assert_problem("twice", download="both", skipped=[], titles=[
+                {**SERIES, "files": [episode(1)]}, {**FILM, "files": [{"source": "a.mkv"}]}])
 
     def test_two_subtitles_with_one_destination_are_refused(self):
         self.assert_files_refused("twice", SERIES, [
