@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import sys
 import time
@@ -586,7 +587,7 @@ def _save_batch(batch: Batch, config: Config) -> None:
 
 @contextlib.contextmanager
 def _locked(config: Config) -> Iterator[None]:
-    """Wait for any other command that changes the saved state, and hold off the next."""
+    """Wait until no other command holds the lock on the saved state, then hold it."""
     config.state.mkdir(parents=True, exist_ok=True)
     with (config.state / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # closing the file releases it
@@ -819,19 +820,25 @@ def _describe(error: Exception) -> str:
 
 
 def _undo_command(batch_id: str) -> str:
-    return f"organize.py undo {batch_id}"
+    """The command that undoes a batch, ready to be pasted into a shell."""
+    # __file__ is the path the script was started by, made absolute, with any link
+    # on the way left as it is.
+    return f"python3 -I {shlex.quote(__file__)} undo {batch_id}"
 
 
 def _run_list(args: argparse.Namespace, config: Config) -> None:
-    downloads = list_downloads(config)
+    # Read under the lock, so that a run still going is never shown as interrupted.
+    with _locked(config):
+        downloads = list_downloads(config)
+        interrupted = [batch for batch in load_batches(config) if batch.status == "applying"]
     for download in downloads:
         if args.all or download.state not in HANDLED_STATES:
             batch = f"  (batch {download.batch})" if download.batch else ""
             print(_printable(f"{download.state:<11}  {download.name}{batch}"))
-    for batch in load_batches(config):
-        if batch.status == "applying":
-            print(_printable(f"interrupted  {batch.download}  (batch {batch.id}, "
-                             f"to undo: {_undo_command(batch.id)})"))
+    for batch in interrupted:
+        # The command comes last, so that pasting to the end of the line runs it.
+        print(_printable(f"interrupted  {batch.download}  (batch {batch.id}), "
+                         f"to undo: {_undo_command(batch.id)}"))
     if not args.all:
         counts = Counter(download.state for download in downloads)
         hidden = ", ".join(f"{counts[state]} {state}" for state in HANDLED_STATES if counts[state])

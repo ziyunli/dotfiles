@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socketserver
 import subprocess
@@ -31,17 +32,23 @@ organize = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = organize
 _spec.loader.exec_module(organize)
 
-# What to do just before a hardlink is made, a file is renamed into place or a lock
-# is asked for, so a test can change the disk, interrupt part way through a run or
-# see a thread about to wait. Audit hooks cannot be removed, so there is one for
-# the whole run and a test fills these in.
-BEFORE = {"os.link": [], "os.rename": [], "fcntl.flock": []}
+# What to do just before a hardlink is made, a file is renamed into place or opened,
+# or a lock is asked for, so a test can change the disk, interrupt part way through a
+# run, see what is being read or see a thread about to wait. Audit hooks cannot be
+# removed, so there is one for the whole run and a test fills these in.
+BEFORE = {"os.link": [], "os.rename": [], "fcntl.flock": [], "open": []}
 
 
 def _audit(event, args):
     for action in BEFORE.get(event, ()):
-        # The second argument is where a link or rename goes, or what flock is to do.
-        action(args[1] if event == "fcntl.flock" else Path(args[1]))
+        # An action is given what is being opened, what flock is to do, or where a
+        # link or rename goes.
+        if event == "open":
+            action(args[0])
+        elif event == "fcntl.flock":
+            action(args[1])
+        else:
+            action(Path(args[1]))
 
 
 sys.addaudithook(_audit)
@@ -726,7 +733,7 @@ class ApplySandbox(CheckSandbox):
         return organize.apply_plan(plan, self.config, code)
 
     def before_each(self, event, action):
-        """Have action called with the destination just before each real os.link or os.rename."""
+        """Have action called just before each real event of this kind, as BEFORE describes."""
         BEFORE[event].append(action)
         self.addCleanup(BEFORE[event].clear)
 
@@ -1435,6 +1442,9 @@ class CommandSandbox(DownloadSandbox):
         self.assertRegex(err, r"\Aerror: .*\n\Z")
         return err
 
+    def undo_command(self, batch_id) -> str:
+        return f"python3 -I {shlex.quote(str(SCRIPT))} undo {batch_id}"
+
     def apply_arguments(self, **overrides) -> tuple[str, str, str]:
         path = self.write_plan(**overrides)
         plan = organize.load_plan(path)
@@ -1461,8 +1471,8 @@ class ListCommandTest(CommandSandbox):
     def test_list_reports_interrupted_batch(self):
         # The download is no longer in the folder, and its batch is still reported.
         self.write_record("20261227-093000", download="Gone", status="applying")
-        interrupted = ("interrupted  Gone  (batch 20261227-093000, "
-                       "to undo: organize.py undo 20261227-093000)")
+        interrupted = ("interrupted  Gone  (batch 20261227-093000), "
+                       f"to undo: {self.undo_command('20261227-093000')}")
         for command in (("list",), ("list", "--all")):
             with self.subTest(command):
                 self.assertEqual(self.output_of(*command), [self.SAGA_LINE, interrupted])
@@ -1473,7 +1483,7 @@ class ApplyCommandTest(CommandSandbox):
         lines = self.output_of(*self.apply_arguments())
         [batch] = organize.load_batches(self.config)
         self.assertEqual(lines, [f"files linked: 5 (batch {batch.id})",
-                                 f"to undo: organize.py undo {batch.id}"])
+                                 f"to undo: {self.undo_command(batch.id)}"])
 
     def test_apply_with_nothing_new_to_link_offers_no_undo(self):
         self.apply()
@@ -1498,14 +1508,14 @@ class ApplyCommandTest(CommandSandbox):
         line = self.error_of(*arguments)
         [batch] = organize.load_batches(self.config)
         self.assertIn("No such file or directory", line)
-        self.assertIn(f"batch {batch.id} was interrupted, to undo: organize.py undo {batch.id}",
+        self.assertIn(f"batch {batch.id} was interrupted, to undo: {self.undo_command(batch.id)}",
                       line)
 
     def test_a_refusal_before_the_check_still_names_the_interrupted_batch(self):
         self.write_record("20261227-093000", download=PLAN["download"], status="applying")
         line = self.error_of("apply", str(self.write_plan()), "00000000")
         self.assertIn("changed since", line)
-        self.assertIn("to undo: organize.py undo 20261227-093000", line)
+        self.assertIn(f"to undo: {self.undo_command('20261227-093000')}", line)
 
     def test_the_interrupted_batch_is_not_named_twice(self):
         self.write_record("20261227-093000", download=PLAN["download"], status="applying")
@@ -1774,26 +1784,90 @@ class LockTest(ApplySandbox):
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
                          ["Film.mkv", PLAN["download"]])
 
-    def test_list_does_not_wait_for_the_lock(self):
-        with self.lock_taken():
-            thread, outcome = self.start("list", lambda: organize.list_downloads(self.config))
-            thread.join(10)
-            self.assertFalse(thread.is_alive())
-        self.assertEqual([download.state for download in outcome[0]], ["ready", "ready"])
+    def lock_is_taken(self) -> bool:
+        with (self.config.state / "lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+
+    def test_list_waits_for_a_running_apply_and_calls_nothing_interrupted(self):
+        release, first, _ = self.stop_at("os.link", self.prepare_apply())  # its record says applying
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            second, outcome = self.start_waiter(lambda: organize.main(["list"], self.config))
+            release.set()
+            first.join(10)
+            second.join(10)
+        self.assertEqual(outcome, [0])
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["ready        Film.mkv", "1 organized (--all to show)"])
+
+    def test_list_holds_the_lock_over_all_the_saved_state_it_reads(self):
+        organize.set_ignored("Film.mkv", True, self.config)
+        self.write_record("20261227-093000", status="applying")
+        reads = set()
+
+        def note(opened):
+            name = os.path.basename(str(opened))
+            if name in ("ignored.json", "20261227-093000.json"):
+                reads.add((name, self.lock_is_taken()))
+
+        self.before_each("open", note)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(organize.main(["list"], self.config), 0)
+        self.assertEqual(reads, {("ignored.json", True), ("20261227-093000.json", True)})
 
 
-class EntryPointTest(DownloadSandbox):
-    def run_script(self, *argv) -> subprocess.CompletedProcess:
+class EntryPointTest(CommandSandbox):
+    def run_in_sandbox(self, command, **options) -> subprocess.CompletedProcess:
         # HOME is the sandbox, which is also the working folder. Calling it "." keeps
         # the socket's path short enough, and nothing can reach the real rtorrent.
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *argv],
-                              env={**os.environ, "HOME": "."}, capture_output=True,
-                              encoding="utf-8", timeout=60)
+        return subprocess.run(command, env={**os.environ, "HOME": "."}, cwd=self.home,
+                              capture_output=True, encoding="utf-8", timeout=60, **options)
 
-    def test_the_script_lists_the_downloads_of_the_home_folder(self):
+    def run_script(self, *argv, script=SCRIPT) -> subprocess.CompletedProcess:
+        return self.run_in_sandbox([sys.executable, "-I", str(script), *argv])
+
+    def link_rtorrent_socket(self):
+        """Put the sandbox's rtorrent where the script looks for it."""
         link = self.home / ".config/rtorrent/socket"
         link.parent.mkdir(parents=True)
         link.symlink_to("../../rt.sock")
+
+    def paste(self, line):
+        """Run the command that ends a printed line, as a shell would when it is pasted."""
+        command = line.partition("to undo: ")[2]
+        ran = self.run_in_sandbox(command, shell=True)
+        self.assertEqual((ran.returncode, ran.stderr), (0, ""), command)
+
+    def test_the_printed_undo_command_runs_when_pasted_into_a_shell(self):
+        self.link_rtorrent_socket()
+        # Started through a link in a folder with a space, much as it is installed.
+        script = self.home / "skill folder/organize.py"
+        script.parent.mkdir()
+        script.symlink_to(SCRIPT)
+        command = f"python3 -I {shlex.quote(str(script))} undo "
+        with self.subTest("printed by apply"):
+            applied = self.run_script(*self.apply_arguments(), script=script)
+            self.assertEqual((applied.returncode, applied.stderr), (0, ""))
+            line = applied.stdout.splitlines()[-1]
+            self.assertIn(f"to undo: {command}", line)
+            self.paste(line)
+            self.assertEqual(self.statuses(), ["undone"])
+            self.assertEqual(self.library_files(), [])
+        with self.subTest("printed by list"):
+            self.set_status(self.apply().id, "applying")
+            listed = self.run_script("list", script=script)
+            [line] = [line for line in listed.stdout.splitlines() if line.startswith("interrupted")]
+            self.assertIn(f"to undo: {command}", line)
+            self.paste(line)
+            self.assertEqual(self.statuses(), ["undone", "undone"])
+            self.assertEqual(self.library_files(), [])
+
+    def test_the_script_lists_the_downloads_of_the_home_folder(self):
+        self.link_rtorrent_socket()
         ran = self.run_script("list")
         self.assertEqual((ran.returncode, ran.stdout, ran.stderr),
                          (0, f"ready        {PLAN['download']}\n", ""))
