@@ -531,12 +531,20 @@ class CheckLibraryTest(CheckSandbox):
         self.config.libraries["shows"].rmdir()
         self.assertEqual(self.check(), [])
 
-    def test_a_library_folder_leading_outside_is_refused(self):
+    def assert_symlinked_folder_refused(self, folder):
+        """The plan's one problem is this folder of the anime library, named by itself."""
         (self.home / "elsewhere").mkdir()
-        folder = self.home / "watch" / SAGA_FOLDER
-        folder.mkdir()
-        (folder / "Season 01").symlink_to(self.home / "elsewhere")
-        self.assert_problem("outside")
+        symlink = self.config.libraries["anime"] / folder
+        symlink.parent.mkdir(exist_ok=True)
+        symlink.symlink_to(self.home / "elsewhere")
+        self.assert_problem(f"{folder} leads outside")
+
+    def test_a_season_folder_leading_outside_is_refused(self):
+        self.assert_symlinked_folder_refused(f"{SAGA_FOLDER.removeprefix('anime/')}/Season 01")
+
+    def test_a_title_folder_leading_outside_is_refused_once(self):
+        # The plan has files in two of this title's seasons, and both are behind it.
+        self.assert_symlinked_folder_refused(SAGA_FOLDER.removeprefix("anime/"))
 
     def test_a_different_file_at_the_destination_is_refused(self):
         self.add_library_file(f"{SAGA_FOLDER}/Season 01/S01E01.mkv")

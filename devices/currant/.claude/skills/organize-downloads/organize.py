@@ -399,8 +399,12 @@ def _destination_problem(link: Link, library: Path) -> str | None:
     for part in place.parts:
         if len(os.fsencode(part)) > 255:
             return f"this name is too long for the filesystem: {part}"
-    if not link.destination.parent.resolve().is_relative_to(library.resolve()):
-        return f"{place.parent} leads outside the {kind} library"
+    root = library.resolve()
+    if not link.destination.parent.resolve().is_relative_to(root):
+        # The outermost folder is the one at fault, and naming it reports it once.
+        folder = next(folder for folder in reversed(place.parents)
+                      if not (library / folder).resolve().is_relative_to(root))
+        return f"{folder} leads outside the {kind} library"
     if os.path.lexists(link.destination):
         # A hardlink of the source is already done. A symlink to it is not.
         if os.path.samestat(link.destination.lstat(), link.source.stat()):
