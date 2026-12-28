@@ -467,6 +467,12 @@ def check_plan(plan: Plan, config: Config) -> list[str]:
     # Read first, so that nothing is said about a plan while rtorrent is out of reach.
     torrents = read_torrents(config.rtorrent_socket)
     problems = [f"open question: {question}" for question in plan.questions]
+    # Refused, because undoing that run afterwards would take away links made now.
+    interrupted = next((batch.id for batch in load_batches(config)
+                        if batch.download == plan.download and batch.status == "applying"), None)
+    if interrupted:
+        problems.append(f"an earlier run on {plan.download} was interrupted; "
+                        f"undo batch {interrupted} first")
     download = config.downloads / plan.download
     # Either of these makes any complaint about the files in the download noise.
     if not download.exists():
@@ -529,7 +535,12 @@ def _save_batch(batch: Batch, config: Config) -> None:
     path = _record_path(batch.id, config)
     path.parent.mkdir(parents=True, exist_ok=True)
     draft = path.with_suffix(".tmp")
-    draft.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    with draft.open("w", encoding="utf-8") as file:
+        json.dump(record, file, indent=2)
+        # On disk before it takes the record's place, or a power cut could leave
+        # the record empty.
+        file.flush()
+        os.fsync(file.fileno())
     os.replace(draft, path)
 
 

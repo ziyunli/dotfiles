@@ -738,6 +738,11 @@ class ApplySandbox(CheckSandbox):
         path.write_text(json.dumps({**record, **changes}), encoding="utf-8")
         return path
 
+    def set_status(self, batch_id, status):
+        path = self.record_path(batch_id)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**record, "status": status}), encoding="utf-8")
+
     def statuses(self) -> list[str]:
         return [batch.status for batch in organize.load_batches(self.config)]
 
@@ -1041,9 +1046,7 @@ class UndoTest(ApplySandbox):
         self.assertEqual(self.statuses(), ["undone"])
 
     def test_interrupted_batch_can_be_undone(self):
-        path = self.record_path(self.batch.id)
-        record = json.loads(path.read_text(encoding="utf-8"))
-        path.write_text(json.dumps({**record, "status": "applying"}), encoding="utf-8")
+        self.set_status(self.batch.id, "applying")
         self.destinations[1].unlink()
         removed, kept = self.undo()
         self.assertEqual((len(removed), kept), (4, []))
@@ -1071,6 +1074,46 @@ class UndoTest(ApplySandbox):
         self.undo()
         with self.assertRaisesRegex(organize.OrganizeError, "already undone"):
             self.undo()
+
+
+class InterruptedBatchTest(ApplySandbox):
+    def killed_after_one_link(self) -> str:
+        """The id of a batch whose run was killed after its first link."""
+        batch = self.apply()
+        for record in batch.links[1:]:
+            os.unlink(record.destination)
+        self.set_status(batch.id, "applying")
+        return batch.id
+
+    def records_on_disk(self) -> dict:
+        return {path.name: path.read_bytes()
+                for path in (self.config.state / "batches").iterdir()}
+
+    def test_the_check_says_to_undo_an_interrupted_batch_first(self):
+        batch_id = self.killed_after_one_link()
+        self.assertIn(f"undo batch {batch_id} first", self.assert_problem("interrupted"))
+
+    def test_applying_over_an_interrupted_batch_is_refused_and_changes_nothing(self):
+        self.killed_after_one_link()
+        library, records = self.library_files(), self.records_on_disk()
+        with self.assertRaisesRegex(organize.OrganizeError, "interrupted"):
+            self.apply()
+        self.assertEqual(self.library_files(), library)
+        self.assertEqual(self.records_on_disk(), records)
+
+    def test_the_plan_applies_once_the_interrupted_batch_is_undone(self):
+        organize.undo_batch(self.killed_after_one_link(), self.config)
+        batch = self.apply()
+        self.assertEqual(batch.status, "applied")
+        self.assertEqual([record.destination for record in batch.links],
+                         [str(self.home / "watch" / name) for name in SAGA_LINKS])
+        for record in batch.links:
+            self.assertTrue(os.path.samefile(record.source, record.destination))
+
+    def test_an_interrupted_batch_of_another_download_does_not_block(self):
+        self.write_record("20261227-093000", status="applying")
+        self.assertEqual(self.check(), [])
+        self.assertEqual(self.apply().status, "applied")
 
 
 class BatchRecordTest(ApplySandbox):
