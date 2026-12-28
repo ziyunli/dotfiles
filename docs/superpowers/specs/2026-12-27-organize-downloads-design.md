@@ -1,6 +1,6 @@
 # Organize downloads into the Jellyfin library
 
-Status: draft, awaiting approval
+Status: approved 2026-12-27
 Device: `currant`
 
 Titles in this document are invented. This repo is public, so real library
@@ -164,6 +164,10 @@ The script enforces these whatever the plan says.
   fails partway, remove the ones this run made.
 - **No open questions.** Refuse a plan that still has unresolved items.
 - **Reviewed plans only.** Refuse a plan whose review code does not match.
+- **Nothing left out silently.** Every video, subtitle and external audio file must
+  be either planned or skipped.
+- **Names match TMDB.** The review looks up each TMDB ID and refuses if the title,
+  year or episode numbers in the plan differ.
 - **Safe undo.** Each batch is logged. Undo removes a library file only if it is
   still the file that batch linked and another link to it exists, so it can never
   delete the last copy. It then removes folders the batch created, if empty.
@@ -186,6 +190,7 @@ Checked on this machine on 2026-12-27.
   `d.directory` when `d.is_multi_file` is 1, otherwise `d.directory` joined with
   `d.name`. That matched every tracked entry in `~/downloads`.
 - `~/downloads` also holds `*.meta` files from magnet links. Ignore them.
+- Claude Code loads a skill whose `SKILL.md` is a symlink, as `install.sh` creates.
 - Jellyfin watches the library folders, so new files appear without a rescan.
 - TMDB v3 endpoints: `/3/search/tv`, `/3/search/movie`, `/3/tv/{series_id}` and
   `/3/tv/{series_id}/season/{season_number}`, with a Bearer token.
@@ -225,5 +230,3 @@ Test first, against real files and hardlinks in a temporary directory.
 
 - Plan file format, subcommand names and module layout.
 - Exact wording and layout of the review output, within the rules above.
-- Confirming that Claude Code loads a skill whose files are symlinks, as
-  `install.sh` creates them. If not, propose a fix before changing `install.sh`.
