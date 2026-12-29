@@ -259,7 +259,7 @@ def load_plan(path: Path) -> Plan:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except OSError as error:
-        raise OrganizeError(f"cannot read the plan: {error}") from error
+        raise OrganizeError(f"cannot read the plan: {_describe(error)}") from error
     except ValueError as error:
         raise OrganizeError(f"the plan {path} is not valid JSON: {error}") from error
 

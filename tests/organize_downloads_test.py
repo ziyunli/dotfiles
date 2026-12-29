@@ -1617,6 +1617,11 @@ class EscapingTest(CommandSandbox):
                 self.assertIn(f"'{name}'",
                               self.error_of("apply", str(self.write_plan(**plan)), "00000000"))
 
+    def test_a_missing_plan_file_is_named_as_it_is(self):
+        path = self.home / "例\u3000Saga.json"
+        self.assertEqual(self.error_of("apply", str(path), "00000000"),
+                         f"error: cannot read the plan: No such file or directory: {path}\n")
+
 
 class UsageTest(Sandbox):
     COMMANDS = {
