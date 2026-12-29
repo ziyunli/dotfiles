@@ -2227,7 +2227,7 @@ class CheckNamesTest(TmdbSandbox):
 
     def names_problems(self, **overrides) -> list[str]:
         plan = organize.load_plan(self.write_plan(**overrides))
-        return organize.check_names(plan, organize.Tmdb(self.config))
+        return list(organize.check_names(plan, organize.Tmdb(self.config)))
 
     def episodes(self, *numbers) -> list[str]:
         """The problems with the series when its files hold these episodes of season 1."""
@@ -2531,32 +2531,59 @@ class CollapsingTest(ListingSandbox):
             f"S01E07.mkv  <-  {long_name(7)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv")
 
     def test_a_subtitle_or_audio_line_is_left_out_only_if_named_after_its_video(self):
-        for case, video, other, printed in (
-            ("the same name", "Show 1.mkv", "Show 1.ass", False),
-            ("with a tag", "Show 1.mkv", "Show 1.sc.ass", False),
-            ("in the same folder", "SP/Show 1.mkv", "SP/Show 1.ass", False),
-            ("audio", "Show 1.mkv", "Show 1.mka", False),
-            ("a longer number", "Show 1.mkv", "Show 10.ass", True),
-            ("in another folder", "Show 1.mkv", "Subs/Show 1.ass", True),
-            ("outside the video's folder", "SP/Show 1.mkv", "Show 1.ass", True),
-            ("part of the name", "Show 1.x.mkv", "Show 1.ass", True),
-            ("audio of another file", "Show 1.mkv", "Show 2.mka", True),
-            ("a tag naming a script", "Show 05.mkv", "Show 05.zh-Hans.ass", False),
-            ("after a video extension with a digit", "Show 05.mp4", "Show 05.ass", False),
+        for case, video, other, suffix, printed in (
+            ("the same name", "Show 1.mkv", "Show 1.ass", "", False),
+            ("with a tag", "Show 1.mkv", "Show 1.sc.ass", ".sc", False),
+            ("a tag in another case", "Show 1.mkv", "Show 1.SC.ass", ".sc", False),
+            ("in the same folder", "SP/Show 1.mkv", "SP/Show 1.ass", "", False),
+            ("audio", "Show 1.mkv", "Show 1.mka", "", False),
+            # A tag the library file does not get as it is can hide a mix up.
+            ("a dropped tag", "Show 1.mkv", "Show 1.sc.ass", "", True),
+            ("an added tag", "Show 1.mkv", "Show 1.ass", ".sc", True),
+            ("a renamed tag", "Show 1.mkv", "Show 1.chs.ass", ".sc", True),
+            ("a longer number", "Show 1.mkv", "Show 10.ass", "", True),
+            ("the video's name in another case", "Show 1.mkv", "show 1.ass", "", True),
+            ("in another folder", "Show 1.mkv", "Subs/Show 1.ass", "", True),
+            ("outside the video's folder", "SP/Show 1.mkv", "Show 1.ass", "", True),
+            ("part of the name", "Show 1.x.mkv", "Show 1.ass", "", True),
+            ("audio of another file", "Show 1.mkv", "Show 2.mka", "", True),
+            ("a tag naming a script", "Show 05.mkv", "Show 05.zh-Hans.ass", ".zh-Hans", False),
+            ("after a video extension with a digit", "Show 05.mp4", "Show 05.ass", "", False),
             # A half episode such as 05.5 is not a tag on episode 05, so any digit
             # after the video's name keeps the line, at the price of a tag like es-419.
-            ("a half episode", "Show 05.mkv", "Show 05.5.ass", True),
-            ("a half episode with a tag", "Show 05.mkv", "Show 05.5.sc.ass", True),
-            ("a half episode's audio", "Show 05.mkv", "Show 05.5.mka", True),
-            ("a number after the tag", "Show 05.mkv", "Show 05.sc.2.ass", True),
-            ("a tag holding a digit", "Show 05.mkv", "Show 05.es-419.ass", True),
+            ("a half episode", "Show 05.mkv", "Show 05.5.ass", "", True),
+            ("a half episode with a tag", "Show 05.mkv", "Show 05.5.sc.ass", "", True),
+            ("a half episode's audio", "Show 05.mkv", "Show 05.5.mka", "", True),
+            ("a number after the tag", "Show 05.mkv", "Show 05.sc.2.ass", "", True),
+            ("a tag holding a digit", "Show 05.mkv", "Show 05.es-419.ass", "", True),
+            ("a half episode planned as a tag", "Show 05.mkv", "Show 05.5.ass", ".5", True),
+            ("a planned tag holding a digit", "Show 05.mkv", "Show 05.es-419.ass", ".es-419", True),
         ):
             with self.subTest(case):
                 extension = Path(other).suffix
                 self.assert_listed(
-                    [*numbered(video), {"source": other, "season": 1, "episode": 1}],
+                    [*numbered(video),
+                     {"source": other, "season": 1, "episode": 1, "suffix": suffix}],
                     f"S01E01{Path(video).suffix}  <-  {video}",
-                    *([f"S01E01{extension}  <-  {other}"] if printed else []))
+                    *([f"S01E01{suffix}{extension}  <-  {other}"] if printed else []))
+
+    def test_swapped_subtitle_languages_are_printed(self):
+        files = long_files(range(1, 5))
+        sc, tc = files[4], files[5]  # episode 2's
+        files[4:6] = {**sc, "source": tc["source"]}, {**tc, "source": sc["source"]}
+        self.assert_listed(
+            files,
+            f"S01E01.mkv  <-  {long_name(1)}.mkv", f"S01E02.mkv  <-  {long_name(2)}.mkv",
+            f"S01E02.sc.ass  <-  {long_name(2)}.tc.ass",
+            f"S01E02.tc.ass  <-  {long_name(2)}.sc.ass",
+            f"S01E03.mkv  <-  {long_name(3)}.mkv", f"S01E04.mkv  <-  {long_name(4)}.mkv")
+
+    def test_another_videos_subtitle_is_printed(self):
+        self.assert_listed(
+            [*numbered("Saga.mkv", "Saga.Afterglow.mkv"),
+             {"source": "Saga.Afterglow.ass", "season": 1, "episode": 1}],
+            "S01E01.mkv  <-  Saga.mkv", "S01E01.ass  <-  Saga.Afterglow.ass",
+            "S01E02.mkv  <-  Saga.Afterglow.mkv")
 
     def test_a_subtitle_of_other_episodes_than_the_video_is_printed(self):
         # Named after the video, so only the numbers tell them apart.
@@ -2811,6 +2838,23 @@ class ReviewCommandTest(TmdbSandbox):
                 self.assertTrue(failure.startswith("- "), failure)
                 self.assertNotIn(TOKEN, "\n".join(lines))
 
+    def test_name_problems_found_before_a_failed_lookup_are_kept(self):
+        wrong_year = "- Example Saga (2003) [tmdbid-11111]: the year on TMDB is 2002"
+        limited = "failed: too many requests, try again later"
+        titles = [{**SERIES, "year": 2003}, FILM]
+        with self.subTest("a later title"):
+            self.replies["/3/movie/22222"] = 429
+            self.assertEqual(self.refused(titles=titles)[-3:], [
+                "Cannot apply yet:", wrong_year, f"- TMDB lookup of film 22222 {limited}"])
+        with self.subTest("a later season of the same title"):
+            # Season 1 is looked up before season 0, as the plan names it first.
+            self.replies["/3/tv/11111/season/1"] = season_reply(2)
+            self.replies["/3/tv/11111/season/0"] = 429
+            self.assertEqual(self.refused(titles=titles)[-4:], [
+                "Cannot apply yet:", wrong_year,
+                "- Example Saga (2003) [tmdbid-11111]: S01E03 is not on TMDB",
+                f"- TMDB lookup of season 0 of series 11111 {limited}"])
+
     def test_unreachable_rtorrent_stops_the_review(self):
         self.config = dataclasses.replace(self.config, rtorrent_socket=Path("missing.sock"))
         self.assertIn("rtorrent", self.error_of(*self.review_arguments()))
@@ -2846,6 +2890,14 @@ class ReviewCommandTest(TmdbSandbox):
         with self.subTest("a title too long for the filesystem"):
             lines = self.refused(**only(SERIES, title="长" * 90))
             self.assertIn("  S00E04.mkv  <-  SP/特典 01.mkv", lines)
+
+    def test_numbers_too_long_to_read_do_not_continue_a_run(self):
+        # No file can have such a name, so only a broken plan does. int() reads no more
+        # than 4300 digits.
+        sources = [f"Show {'1' * 4300}{number}.mkv" for number in (1, 2, 3)]
+        lines = self.refused(**only(SERIES, files=numbered(*sources)))
+        for number, source in enumerate(sources, 1):
+            self.assertIn(f"  S01E0{number}.mkv  <-  {source}", lines)
 
     def test_allowed_untracked_download_is_flagged(self):
         self.add_saga(tracked=False)

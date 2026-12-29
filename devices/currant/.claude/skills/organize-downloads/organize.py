@@ -683,48 +683,49 @@ def _year(date: str | None) -> str:
     return (date or "")[:4]
 
 
-def _episode_problems(title: Title, label: str, tmdb: Tmdb) -> list[str]:
+def _episode_problems(title: Title, label: str, tmdb: Tmdb) -> Iterator[str]:
     """Episodes the plan uses that TMDB does not list. A range is checked at both ends."""
     used = {}  # the episode numbers the plan uses, by season
     for file in title.files:
         numbers = _episodes(file)
         used.setdefault(file.season, set()).update((numbers[0], numbers[-1]))
-    problems = []
     for season, numbers in used.items():
         try:
             episodes = tmdb.season(title.tmdb_id, season)["episodes"]
         except NotOnTmdb:
-            problems.append(f"{label}: season {season} is not on TMDB")
+            yield f"{label}: season {season} is not on TMDB"
             continue
         missing = numbers - {episode["episode_number"] for episode in episodes}
-        problems += [f"{label}: S{season:02d}E{number:02d} is not on TMDB"
-                     for number in sorted(missing)]
-    return problems
+        for number in sorted(missing):
+            yield f"{label}: S{season:02d}E{number:02d} is not on TMDB"
 
 
-def _title_problems(title: Title, tmdb: Tmdb) -> list[str]:
+def _title_problems(title: Title, tmdb: Tmdb) -> Iterator[str]:
     """Where one title of a plan differs from TMDB's account of its ID."""
     label = f"{title.title} ({title.year}) [tmdbid-{title.tmdb_id}]"
     kind = "tv" if title.kind in SERIES_KINDS else "movie"
     try:
         found = tmdb.series(title.tmdb_id) if kind == "tv" else tmdb.movie(title.tmdb_id)
     except NotOnTmdb:
-        return [f"{label}: the ID is not on TMDB"]
+        yield f"{label}: the ID is not on TMDB"
+        return
     name_key, _, date_key = TMDB_TITLE_KEYS[kind]
-    problems = []
     if clean_title(found[name_key]) != clean_title(title.title):
-        problems.append(f"{label}: the title on TMDB is {_printable(found[name_key])}")
+        yield f"{label}: the title on TMDB is {_printable(found[name_key])}"
     year = _year(found.get(date_key))
     if year != str(title.year):
-        problems.append(f"{label}: the year on TMDB is {_printable(year) or '-'}")
+        yield f"{label}: the year on TMDB is {_printable(year) or '-'}"
     if kind == "tv":
-        problems += _episode_problems(title, label, tmdb)
-    return problems
+        yield from _episode_problems(title, label, tmdb)
 
 
-def check_names(plan: Plan, tmdb: Tmdb) -> list[str]:
-    """Where the plan's titles, years and episode numbers differ from TMDB's."""
-    return [problem for title in plan.titles for problem in _title_problems(title, tmdb)]
+def check_names(plan: Plan, tmdb: Tmdb) -> Iterator[str]:
+    """Where the plan's titles, years and episode numbers differ from TMDB's.
+
+    Each is given as it is found, so that a lookup that fails loses none before it.
+    """
+    for title in plan.titles:
+        yield from _title_problems(title, tmdb)
 
 
 def review_code(plan: Plan, links: list[Link]) -> str:
@@ -782,8 +783,11 @@ def _rising_numbers(last: Link, link: Link) -> set[int]:
             # The two must get the same ending in the library.
             or (earlier.suffix, last.source.suffix) != (later.suffix, link.source.suffix)):
         return set()
-    text, numbers = _number_parts(earlier.source)
-    later_text, later_numbers = _number_parts(later.source)
+    try:
+        text, numbers = _number_parts(earlier.source)
+        later_text, later_numbers = _number_parts(later.source)
+    except ValueError:  # a number too long for int to read, as no real file name has
+        return set()
     steps = [new - old for old, new in zip(numbers, later_numbers)]
     if text != later_text or not set(steps) <= {0, 1}:
         return set()
@@ -804,19 +808,23 @@ def _named_after(link: Link, videos: list[Link]) -> bool:
     if (len(videos) != 1
             or link.source.suffix.lower() not in SUBTITLE_EXTENSIONS | AUDIO_EXTENSIONS):
         return False
-    video, name = (source.removesuffix(Path(source).suffix)
-                   for source in (videos[0].file.source, link.file.source))
-    # Only a tag without digits may follow the video's name. A digit there may well
-    # belong to another episode, as in the half episode 05.5 beside 05.
-    return name.startswith(video) and re.fullmatch(r"(\.\D*)?", name.removeprefix(video)) is not None
+    video, source = videos[0].file.source, link.file.source
+    name = video.removesuffix(Path(video).suffix)
+    # The line goes only if the video's name is followed by just what the library file
+    # gets. A renamed, added or dropped tag could hide swapped languages or another
+    # video's subtitle. A digit may belong to another episode, as in the half episode
+    # 05.5 beside 05, so a tag holding one is always shown.
+    return (source.startswith(name)
+            and source.removeprefix(name).lower() == (link.file.suffix + Path(source).suffix).lower()
+            and not re.search(r"\d", link.file.suffix))
 
 
 def _file_lines(links: list[Link], full: bool) -> list[str]:
     """The lines for the files of one library folder, in episode order.
 
-    Unless full, a subtitle or audio file named after its video has no line of its
-    own, and three or more videos that follow one another are cut to the first and
-    the last.
+    Unless full, a subtitle or audio file named after its video and its planned
+    suffix has no line of its own, and three or more videos that follow one another
+    are cut to the first and the last.
     """
     episodes = {}  # the links for the same episodes, videos first
     for link in sorted(links, key=lambda link: (
@@ -1216,7 +1224,9 @@ def _run_review(args: argparse.Namespace, config: Config) -> int:
     with _locked(config):
         problems = check_plan(plan, config)
     try:
-        problems += check_names(plan, Tmdb(config))
+        # Added one at a time, so that those found before a lookup fails stay.
+        for problem in check_names(plan, Tmdb(config)):
+            problems.append(problem)
     except OrganizeError as error:
         # One more problem, so that the rest of the review can still be read.
         problems.append(str(error))
