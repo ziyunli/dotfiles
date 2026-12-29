@@ -2,7 +2,9 @@
 """Tests for the script behind the organize-downloads skill."""
 import contextlib
 import dataclasses
+import errno
 import fcntl
+import http.server
 import importlib.util
 import io
 import json
@@ -10,12 +12,15 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import unittest
+import urllib.parse
 import xmlrpc.client
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,6 +28,8 @@ from pathlib import Path
 # install.sh links every file under devices/currant/, so loading the script must
 # not leave a __pycache__ beside it.
 sys.dont_write_bytecode = True
+# The stand-in for TMDB is on this machine, so no proxy must be asked for it.
+os.environ["no_proxy"] = "127.0.0.1"
 
 SCRIPT = (Path(__file__).resolve().parent.parent
           / "devices/currant/.claude/skills/organize-downloads/organize.py")
@@ -104,6 +111,30 @@ RECORDED_REPLY = (
     "<value><string>Example Film.mkv</string></value></data></array></value>"
     "</data></array></value></param></params></methodResponse>"
 ).encode("utf-8")
+
+
+TOKEN = "test-token"  # invented, and the only token any test uses
+
+# What the stand-in for TMDB holds, which agrees with PLAN.
+SERIES_REPLY = {
+    "id": 11111, "name": "Example Saga", "original_name": "例 Saga", "first_air_date": "2002-10-05",
+    "seasons": [{"season_number": 0, "episode_count": 4}, {"season_number": 1, "episode_count": 3}]}
+FILM_REPLY = {
+    "id": 22222, "title": "Example Saga: Afterglow", "original_title": "例 Saga 残照",
+    "release_date": "2006-03-04", "runtime": 95}
+
+
+def season_reply(count) -> dict:
+    return {"episodes": [
+        {"episode_number": number, "name": f"Part {number}", "air_date": "2002-10-05", "runtime": 24}
+        for number in range(1, count + 1)]}
+
+
+def http_reply(status, body, length=None) -> bytes:
+    """The bytes of an HTTP reply, claiming a body of this length if one is given."""
+    data = body.encode("utf-8")
+    head = f"HTTP/1.0 {status}\r\nContent-Length: {len(data) if length is None else length}\r\n\r\n"
+    return head.encode("latin-1") + data
 
 
 def only(base, **changes):
@@ -199,7 +230,8 @@ class ConfigTest(unittest.TestCase):
             state=home / ".local/state/organize-downloads",
             rtorrent_socket=home / ".config/rtorrent/socket",
             tmdb_token=home / ".config/organize-downloads/tmdb-token",
-            tmdb_url="https://api.themoviedb.org"))
+            tmdb_url="https://api.themoviedb.org",
+            tmdb_timeout=20))
 
 
 class NamingTest(Sandbox):
@@ -1630,6 +1662,14 @@ class UsageTest(Sandbox):
         "undo": "take a batch's links out of the library",
         "ignore": "leave a download out of the list",
         "unignore": "list an ignored download again",
+        "tmdb": "look up titles on TMDB",
+    }
+    LOOKUPS = {
+        "search-tv": "find series by name",
+        "search-movie": "find films by name",
+        "series": "show the seasons of a series",
+        "season": "show the episodes of a season",
+        "movie": "show a film",
     }
 
     def exit_of(self, *argv) -> tuple[int, str, str]:
@@ -1641,18 +1681,24 @@ class UsageTest(Sandbox):
         plain = [re.sub(r"\x1b\[[0-9;]*m", "", stream.getvalue()) for stream in (out, err)]
         return caught.exception.code, *plain
 
-    def test_help_describes_every_command(self):
-        status, out, _ = self.exit_of("--help")
+    def assert_help_describes(self, commands, *group):
+        status, out, _ = self.exit_of(*group, "--help")
         self.assertEqual(status, 0)
-        for command, description in self.COMMANDS.items():
+        for command, description in commands.items():
             with self.subTest(command):
                 self.assertIn(f"{command} {description}", " ".join(out.split()))
-                status, own_help, _ = self.exit_of(command, "--help")
+                status, own_help, _ = self.exit_of(*group, command, "--help")
                 self.assertEqual(status, 0)
                 self.assertIn(description, " ".join(own_help.split()))
 
+    def test_help_describes_every_command(self):
+        self.assert_help_describes(self.COMMANDS)
+        self.assert_help_describes(self.LOOKUPS, "tmdb")
+
     def test_usage_errors_exit_with_2(self):
-        for argv in ((), ("nonsense",), ("apply",), ("apply", "plan.json"), ("undo",)):
+        for argv in ((), ("nonsense",), ("apply",), ("apply", "plan.json"), ("undo",), ("tmdb",),
+                     ("tmdb", "nonsense"), ("tmdb", "search-tv"), ("tmdb", "series", "one"),
+                     ("tmdb", "season", "1"), ("tmdb", "search-movie", "Saga", "--year", "last")):
             with self.subTest(argv):
                 self.assertEqual(self.exit_of(*argv)[0], 2)
 
@@ -1883,6 +1929,390 @@ class EntryPointTest(CommandSandbox):
         self.assertEqual(ran.stderr, "error: there is no batch '20261227-093000'\n")
         self.assertEqual(self.run_script().returncode, 2)
         self.assertEqual(self.run_script("--help").returncode, 0)
+
+
+class TmdbSandbox(CommandSandbox):
+    """A sandbox with a saved token and a stand-in for TMDB on this machine."""
+
+    def setUp(self):
+        super().setUp()
+        # What is served at each path: a value sent as JSON, a status to fail with, or
+        # a function that is given the Authorization header and returns the raw reply.
+        self.replies = {
+            "/3/search/tv": {"results": [SERIES_REPLY]},
+            "/3/search/movie": {"results": [FILM_REPLY]},
+            "/3/tv/11111": SERIES_REPLY,
+            "/3/tv/11111/season/0": season_reply(4),
+            "/3/tv/11111/season/1": season_reply(3),
+            "/3/movie/22222": FILM_REPLY,
+        }
+        self.asked = []  # the path, parameters and Authorization header of each request
+        sandbox = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                url = urllib.parse.urlsplit(self.path)
+                sent = self.headers["Authorization"]
+                sandbox.asked.append((url.path, dict(urllib.parse.parse_qsl(url.query)), sent))
+                reply = sandbox.replies.get(url.path, 404)
+                if isinstance(reply, int):
+                    # The token comes back, as from a careless server.
+                    self.wfile.write(http_reply(f"{reply} {sent}", f"refused: {sent}"))
+                elif callable(reply):
+                    self.wfile.write(reply(sent))
+                else:
+                    self.wfile.write(http_reply("200 OK", json.dumps(reply)))
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.config = dataclasses.replace(
+            self.config, tmdb_url=f"http://127.0.0.1:{server.server_port}")
+        self.save_token(f"{TOKEN}\n")
+
+    def save_token(self, content, mode=0o600):
+        path = self.config.tmdb_token
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8", errors="surrogateescape")
+        path.chmod(mode)
+
+    def assert_no_token(self, error):
+        """Neither the message nor a traceback, causes included, may hold the token."""
+        self.assertNotIn(TOKEN, "".join(
+            traceback.format_exception(type(error), error, error.__traceback__)))
+
+
+class TmdbLookupTest(TmdbSandbox):
+    def test_sends_bearer_token_and_english(self):
+        tmdb = organize.Tmdb(self.config)
+        query = "例 Saga & Co #1?"
+        tmdb.search("tv", query, None)
+        tmdb.search("movie", query, None)
+        tmdb.series(11111)
+        tmdb.season(11111, 1)
+        tmdb.movie(22222)
+        self.assertEqual([path for path, _, _ in self.asked], [
+            "/3/search/tv", "/3/search/movie", "/3/tv/11111", "/3/tv/11111/season/1",
+            "/3/movie/22222"])
+        for path, parameters, sent in self.asked:
+            with self.subTest(path):
+                self.assertEqual(sent, f"Bearer {TOKEN}")
+                self.assertEqual(parameters["language"], "en-US")
+        self.assertEqual(self.asked[0][1], {"query": query, "language": "en-US"})
+
+    def test_lookups_return_what_tmdb_sent(self):
+        tmdb = organize.Tmdb(self.config)
+        self.assertEqual(tmdb.search("tv", "Saga", None), [SERIES_REPLY])
+        self.assertEqual(tmdb.search("movie", "Saga", None), [FILM_REPLY])
+        self.assertEqual(tmdb.series(11111), SERIES_REPLY)
+        self.assertEqual(tmdb.season(11111, 0), season_reply(4))
+        self.assertEqual(tmdb.movie(22222), FILM_REPLY)
+
+    def test_year_filter(self):
+        tmdb = organize.Tmdb(self.config)
+        for kind, year, narrowed in (("tv", 2002, {"first_air_date_year": "2002"}),
+                                     ("movie", 2006, {"primary_release_year": "2006"}),
+                                     ("tv", None, {}), ("movie", None, {})):
+            with self.subTest(kind=kind, year=year):
+                tmdb.search(kind, "Saga", year)
+                self.assertEqual(self.asked[-1][1],
+                                 {"query": "Saga", "language": "en-US", **narrowed})
+
+    def test_token_problems(self):
+        path = self.config.tmdb_token
+
+        def assert_refused(reason):
+            with self.assertRaises(organize.OrganizeError) as caught:
+                organize.Tmdb(self.config)
+            self.assertIn(str(path), str(caught.exception))
+            self.assertIn(reason, str(caught.exception))
+            self.assert_no_token(caught.exception)
+
+        with self.subTest("missing"):
+            path.unlink()
+            assert_refused("No such file")
+        line = f"{TOKEN}\n"
+        for case, content, mode, reason in (
+            ("empty", "", 0o600, "is empty"),
+            ("only blank space", " \n\n", 0o600, "is empty"),
+            ("readable by all", line, 0o644, "other users"),
+            ("readable by the group", line, 0o640, "other users"),
+            ("writable by the group", line, 0o620, "other users"),
+            ("readable by others", line, 0o604, "other users"),
+            ("writable by others", line, 0o602, "other users"),
+            ("run by others", line, 0o601, "other users"),
+            ("two lines", line * 2, 0o600, "nothing else"),
+            ("a space inside", f"Bearer {line}", 0o600, "nothing else"),
+            ("a control character", f"{TOKEN}\x7f", 0o600, "nothing else"),
+            ("a NUL", f"{TOKEN}\0", 0o600, "nothing else"),
+            ("not ASCII", f"{TOKEN}é", 0o600, "nothing else"),
+            ("not text", f"{TOKEN}\udcff", 0o600, "nothing else"),
+        ):
+            with self.subTest(case):
+                self.save_token(content, mode)
+                assert_refused(reason)
+        self.assertEqual(self.asked, [])
+
+    def test_space_around_the_token_is_not_part_of_it(self):
+        self.save_token(f"  {TOKEN} \r\n\n", 0o400)
+        organize.Tmdb(self.config).series(11111)
+        self.assertEqual(self.asked[-1][2], f"Bearer {TOKEN}")
+
+    def test_a_rejected_token(self):
+        self.replies["/3/tv/11111"] = 401
+        with self.assertRaises(organize.OrganizeError) as caught:
+            organize.Tmdb(self.config).series(11111)
+        self.assertEqual(str(caught.exception), "TMDB rejected the token")
+        self.assert_no_token(caught.exception)
+
+    def test_missing_id_and_rate_limit(self):
+        self.replies["/3/movie/2"] = 429
+        tmdb = organize.Tmdb(self.config)
+        with self.assertRaises(organize.NotOnTmdb) as missing:
+            tmdb.movie(1)
+        with self.assertRaises(organize.OrganizeError) as limited:
+            tmdb.movie(2)
+        self.assertEqual(str(missing.exception), "TMDB lookup of film 1 failed: not on TMDB")
+        self.assertEqual(str(limited.exception),
+                         "TMDB lookup of film 2 failed: too many requests, try again later")
+        self.assertNotIsInstance(limited.exception, organize.NotOnTmdb)
+
+    def test_a_redirect_does_not_take_the_token_with_it(self):
+        self.replies["/3/tv/11111"] = lambda sent: b"HTTP/1.0 302 Found\r\nLocation: /moved\r\n\r\n"
+        self.replies["/moved"] = SERIES_REPLY
+        organize.Tmdb(self.config).series(11111)
+        self.assertEqual([(path, sent) for path, _, sent in self.asked],
+                         [("/3/tv/11111", f"Bearer {TOKEN}"), ("/moved", None)])
+
+
+class TmdbFailureTest(TmdbSandbox):
+    def assert_failure(self, reason):
+        """A series lookup fails with one line that gives the reason and never the token."""
+        line = self.error_of("tmdb", "series", "11111")
+        self.assertIn(f"TMDB lookup of series 11111 failed: {reason}", line)
+        self.assertNotIn(TOKEN, line)
+        with self.assertRaises(organize.OrganizeError) as caught:
+            organize.Tmdb(self.config).series(11111)
+        self.assert_no_token(caught.exception)
+
+    def test_each_bad_reply_is_one_line_without_the_token(self):
+        garbled = "the reply was cut short or garbled"
+        unexpected = "the reply was not the JSON expected"
+        for case, reply, reason in (
+            ("no such ID", 404, "not on TMDB"),
+            ("rate limit", 429, "too many requests"),
+            ("another status", 500, "TMDB answered with HTTP status 500"),
+            ("nothing", lambda sent: b"", "Remote end closed connection without response"),
+            ("not HTTP", lambda sent: sent.encode(), garbled),
+            ("cut short", lambda sent: http_reply("200 OK", sent, length=1000), garbled),
+            ("not JSON", lambda sent: http_reply("200 OK", f"<html>{sent}"), unexpected),
+            ("not text", lambda sent: b"HTTP/1.0 200 OK\r\n\r\n\xff\xfe\xff", unexpected),
+            ("not an object", [f"Bearer {TOKEN}"], unexpected),
+            ("another object", {"status_message": f"Bearer {TOKEN}"}, unexpected),
+        ):
+            with self.subTest(case):
+                self.replies["/3/tv/11111"] = reply
+                self.assert_failure(reason)
+
+    def test_a_rejected_token_is_one_line(self):
+        self.replies["/3/tv/11111"] = 401
+        self.assertEqual(self.error_of("tmdb", "series", "11111"),
+                         "error: TMDB rejected the token\n")
+
+    def test_replies_missing_what_is_needed_are_refused(self):
+        episode = season_reply(1)["episodes"][0]
+        for case, path, argv, reply in (
+            ("search without results", "/3/search/tv", ("search-tv", "Saga"), {}),
+            ("result without a name", "/3/search/movie", ("search-movie", "Saga"),
+             {"results": [without(FILM_REPLY, "title")]}),
+            ("series without seasons", "/3/tv/11111", ("series", "11111"),
+             without(SERIES_REPLY, "seasons")),
+            ("season without a number", "/3/tv/11111", ("series", "11111"),
+             {**SERIES_REPLY, "seasons": [{"episode_count": 1}]}),
+            ("season without episodes", "/3/tv/11111/season/1", ("season", "11111", "1"), {}),
+            ("episode without a number", "/3/tv/11111/season/1", ("season", "11111", "1"),
+             {"episodes": [without(episode, "episode_number")]}),
+            ("film without a title", "/3/movie/22222", ("movie", "22222"),
+             {**FILM_REPLY, "title": None}),
+            ("date that is not text", "/3/movie/22222", ("movie", "22222"),
+             {**FILM_REPLY, "release_date": 2006}),
+        ):
+            with self.subTest(case):
+                self.replies[path] = reply
+                self.assertIn("the reply was not the JSON expected", self.error_of("tmdb", *argv))
+
+    def test_no_connection(self):
+        closed = socket.socket()
+        self.addCleanup(closed.close)
+        closed.bind(("127.0.0.1", 0))  # held but not listening, so connecting is refused
+        self.config = dataclasses.replace(
+            self.config, tmdb_url=f"http://127.0.0.1:{closed.getsockname()[1]}")
+        self.assert_failure(f"[Errno {errno.ECONNREFUSED}] Connection refused")
+
+    def test_a_reply_that_never_comes_times_out(self):
+        silent = socket.create_server(("127.0.0.1", 0))  # takes a connection and never answers
+        self.addCleanup(silent.close)
+        self.config = dataclasses.replace(
+            self.config, tmdb_url=f"http://127.0.0.1:{silent.getsockname()[1]}", tmdb_timeout=0.2)
+        self.assert_failure("timed out")
+
+
+class CheckNamesTest(TmdbSandbox):
+    SAGA = "Example Saga (2002) [tmdbid-11111]"
+
+    def names_problems(self, **overrides) -> list[str]:
+        plan = organize.load_plan(self.write_plan(**overrides))
+        return organize.check_names(plan, organize.Tmdb(self.config))
+
+    def episodes(self, *numbers) -> list[str]:
+        """The problems with the series when its files hold these episodes of season 1."""
+        files = [{**EPISODE, "source": f"{index}.mkv", **number}
+                 for index, number in enumerate(numbers)]
+        return self.names_problems(**only(SERIES, files=files))
+
+    def test_check_names(self):
+        self.assertEqual(self.names_problems(), [])
+        for case, overrides, problem in (
+            ("wrong title", only(SERIES, title="Example Sage"),
+             "Example Sage (2002) [tmdbid-11111]: the title on TMDB is Example Saga"),
+            ("wrong year", only(SERIES, year=2003),
+             "Example Saga (2003) [tmdbid-11111]: the year on TMDB is 2002"),
+            ("wrong film title", only(FILM, title="Other Film"),
+             "Other Film (2006) [tmdbid-22222]: the title on TMDB is Example Saga: Afterglow"),
+            ("wrong film year", only(FILM, year=2007),
+             "Example Saga: Afterglow (2007) [tmdbid-22222]: the year on TMDB is 2006"),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.names_problems(**overrides), [problem])
+
+    def test_episodes_tmdb_does_not_list(self):
+        for case, numbers, missing in (
+            ("one episode", {"episode": 4}, ["S01E04"]),
+            ("end of a range", {"episode": 3, "episode_end": 4}, ["S01E04"]),
+            ("start of a range", {"episode": 0, "episode_end": 1}, ["S01E00"]),
+            ("both ends of a range", {"episode": 4, "episode_end": 5}, ["S01E04", "S01E05"]),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.episodes(numbers), [
+                    f"{self.SAGA}: {episode} is not on TMDB" for episode in missing])
+
+    def test_an_episode_is_reported_once_however_many_files_it_has(self):
+        self.assertEqual(self.episodes({"episode": 4}, {"episode": 4}),
+                         [f"{self.SAGA}: S01E04 is not on TMDB"])
+
+    def test_titles_are_compared_as_they_would_be_in_file_names(self):
+        self.assertEqual(self.names_problems(**only(FILM, title=" Example  Saga Afterglow ")), [])
+
+    def test_each_season_is_fetched_once(self):
+        # Three files of the plan are in season 1, and season 00 is TMDB's season 0.
+        self.names_problems()
+        self.assertEqual(sorted(path for path, _, _ in self.asked), [
+            "/3/movie/22222", "/3/tv/11111", "/3/tv/11111/season/0", "/3/tv/11111/season/1"])
+
+    def test_an_id_tmdb_does_not_have_leaves_the_other_titles_checked(self):
+        self.assertEqual(
+            self.names_problems(titles=[{**SERIES, "tmdb_id": 999}, {**FILM, "year": 2007}]), [
+                "Example Saga (2002) [tmdbid-999]: the ID is not on TMDB",
+                "Example Saga: Afterglow (2007) [tmdbid-22222]: the year on TMDB is 2006"])
+        self.assertEqual(
+            self.names_problems(titles=[{**FILM, "tmdb_id": 999}, {**SERIES, "year": 2003}]), [
+                "Example Saga: Afterglow (2006) [tmdbid-999]: the ID is not on TMDB",
+                "Example Saga (2003) [tmdbid-11111]: the year on TMDB is 2002"])
+
+    def test_a_season_tmdb_does_not_have_leaves_the_other_seasons_checked(self):
+        del self.replies["/3/tv/11111/season/1"]
+        self.replies["/3/tv/11111/season/0"] = season_reply(3)
+        self.assertEqual(self.names_problems(), [
+            f"{self.SAGA}: season 1 is not on TMDB",
+            f"{self.SAGA}: S00E04 is not on TMDB"])
+
+    def test_a_lookup_that_fails_stops_the_check(self):
+        working = dict(self.replies)
+        for path in ("/3/tv/11111", "/3/tv/11111/season/1", "/3/movie/22222"):
+            for status, message in ((401, "rejected"), (429, "too many"), (500, "status 500")):
+                with self.subTest(path=path, status=status):
+                    self.replies = {**working, path: status}
+                    with self.assertRaisesRegex(organize.OrganizeError, message):
+                        self.names_problems()
+
+    def test_a_year_tmdb_does_not_give_never_matches(self):
+        for case, reply in (("empty", {**SERIES_REPLY, "first_air_date": ""}),
+                            ("null", {**SERIES_REPLY, "first_air_date": None}),
+                            ("absent", without(SERIES_REPLY, "first_air_date"))):
+            with self.subTest(case):
+                self.replies["/3/tv/11111"] = reply
+                self.assertEqual(self.names_problems(),
+                                 [f"{self.SAGA}: the year on TMDB is -"])
+
+    def test_a_title_from_tmdb_stays_on_one_line(self):
+        self.replies["/3/tv/11111"] = {**SERIES_REPLY, "name": "Other\nSaga\x1b[2J"}
+        self.assertEqual(self.names_problems(),
+                         [f"{self.SAGA}: the title on TMDB is Other\\nSaga\\x1b[2J"])
+
+
+class TmdbCommandTest(TmdbSandbox):
+    def test_search_prints_a_line_for_each_title(self):
+        self.assertEqual(self.output_of("tmdb", "search-tv", "Saga"),
+                         ["11111  Example Saga  例 Saga  2002"])
+        self.assertEqual(self.output_of("tmdb", "search-movie", "Saga", "--year", "2006"),
+                         ["22222  Example Saga: Afterglow  例 Saga 残照  2006"])
+        self.assertEqual(self.asked[-1][1]["primary_release_year"], "2006")
+        self.replies["/3/search/tv"] = {"results": [SERIES_REPLY, {**SERIES_REPLY, "id": 33333}]}
+        self.assertEqual(self.output_of("tmdb", "search-tv", "Saga", "--year", "2002"), [
+            "11111  Example Saga  例 Saga  2002", "33333  Example Saga  例 Saga  2002"])
+        self.assertEqual(self.asked[-1][1]["first_air_date_year"], "2002")
+
+    def test_a_search_that_finds_nothing_says_so(self):
+        self.replies["/3/search/tv"] = {"results": []}
+        self.assertEqual(self.output_of("tmdb", "search-tv", "Nothing"), ["no results"])
+
+    def test_series_prints_each_season_with_its_episode_count(self):
+        self.assertEqual(self.output_of("tmdb", "series", "11111"),
+                         ["season 0  episodes: 4", "season 1  episodes: 3"])
+
+    def test_season_prints_each_episode(self):
+        self.replies["/3/tv/11111/season/1"] = season_reply(2)
+        self.assertEqual(self.output_of("tmdb", "season", "11111", "1"),
+                         ["1  Part 1  2002-10-05  24", "2  Part 2  2002-10-05  24"])
+
+    def test_movie_prints_the_film(self):
+        self.assertEqual(self.output_of("tmdb", "movie", "22222"),
+                         ["22222  Example Saga: Afterglow  例 Saga 残照  2006"])
+
+    def test_what_tmdb_leaves_empty_is_a_dash(self):
+        self.replies["/3/tv/11111/season/0"] = {"episodes": [
+            {"episode_number": 0, "name": "", "air_date": "", "runtime": None},
+            {"episode_number": 1}]}
+        self.assertEqual(self.output_of("tmdb", "season", "11111", "0"),
+                         ["0  -  -  -", "1  -  -  -"])
+        self.replies["/3/movie/22222"] = {
+            "id": 22222, "title": "Example Film", "original_title": "", "release_date": ""}
+        self.assertEqual(self.output_of("tmdb", "movie", "22222"), ["22222  Example Film  -  -"])
+
+    def test_values_from_tmdb_are_escaped(self):
+        self.replies["/3/movie/22222"] = {
+            **FILM_REPLY, "title": "a\n22222  b", "original_title": "c\x1b[2J",
+            "release_date": "\u202e006"}
+        self.assertEqual(self.output_of("tmdb", "movie", "22222"),
+                         [r"22222  a\n22222  b  c\x1b[2J  \u202e006"])
+
+    def test_a_token_problem_is_one_line(self):
+        self.save_token(f"{TOKEN}\n", 0o644)
+        line = self.error_of("tmdb", "movie", "22222")
+        self.assertIn(str(self.config.tmdb_token), line)
+        self.assertNotIn(TOKEN, line)
+
+    def test_lookups_leave_the_saved_state_alone(self):
+        for argv in (("search-tv", "Saga"), ("search-movie", "Saga"), ("series", "11111"),
+                     ("season", "11111", "1"), ("movie", "22222")):
+            self.output_of("tmdb", *argv)
+        self.assertFalse(self.config.state.exists())
 
 
 if __name__ == "__main__":

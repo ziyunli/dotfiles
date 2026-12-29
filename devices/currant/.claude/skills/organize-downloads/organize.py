@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -18,6 +19,9 @@ import socket
 import sys
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 import xmlrpc.client
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -40,10 +44,21 @@ HANDLED_STATES = ("organized", "ignored")
 # Unicode categories of characters that are invisible or move the cursor: controls,
 # formatting, surrogates, private use, unassigned, line and paragraph separators.
 ESCAPED_CATEGORIES = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+# The keys under which TMDB gives the name, original name and date of each kind it knows.
+TMDB_TITLE_KEYS = {"tv": ("name", "original_name", "first_air_date"),
+                   "movie": ("title", "original_title", "release_date")}
+# The search parameter that keeps only the titles of one year.
+TMDB_YEAR_PARAMETERS = {"tv": "first_air_date_year", "movie": "primary_release_year"}
+# A date, which TMDB may leave empty, null or out altogether.
+TMDB_DATE = (str, type(None))
 
 
 class OrganizeError(Exception):
     """A problem that stops the run. The message is written for the owner."""
+
+
+class NotOnTmdb(OrganizeError):
+    """TMDB has nothing under the ID asked for."""
 
 
 @dataclass(frozen=True)
@@ -54,6 +69,7 @@ class Config:
     rtorrent_socket: Path
     tmdb_token: Path
     tmdb_url: str = "https://api.themoviedb.org"
+    tmdb_timeout: float = 20  # seconds to wait for TMDB
 
     @classmethod
     def from_home(cls, home: Path) -> "Config":
@@ -545,6 +561,156 @@ def check_plan(plan: Plan, config: Config) -> list[str]:
     return list(dict.fromkeys(problems))
 
 
+def _read_token(path: Path) -> str:
+    """The TMDB token, refused if others can get at its file or it cannot be sent as it is."""
+    try:
+        if path.stat().st_mode & 0o077:
+            raise OrganizeError(f"the TMDB token file {path} is open to other users; "
+                                "make it private with chmod 600")
+        token = path.read_text(encoding="ascii", errors="replace").strip()
+    except OSError as error:
+        raise OrganizeError(f"cannot read the TMDB token: {_describe(error)}") from error
+    if not token:
+        raise OrganizeError(f"the TMDB token file {path} is empty")
+    # Checked before any request, because http.client's complaint about a header it
+    # cannot send quotes the whole header, token included.
+    if not re.fullmatch(r"[!-~]+", token):
+        raise OrganizeError(f"the TMDB token file {path} must hold the token and nothing else")
+    return token
+
+
+def _has_shape(value, shape) -> bool:
+    """Whether a value read from JSON has this shape.
+
+    A shape is a type or a tuple of types, a list holding the shape of every item,
+    or a dict holding the shape of each key that is relied on.
+    """
+    if isinstance(shape, dict):
+        return (isinstance(value, dict)
+                and all(_has_shape(value.get(key), part) for key, part in shape.items()))
+    if isinstance(shape, list):
+        return isinstance(value, list) and all(_has_shape(item, shape[0]) for item in value)
+    return isinstance(value, shape)
+
+
+def _title_shape(kind: str) -> dict:
+    """What is relied on in TMDB's account of a series ("tv") or a film ("movie")."""
+    name, _, date = TMDB_TITLE_KEYS[kind]
+    return {"id": int, name: str, date: TMDB_DATE}
+
+
+class Tmdb:
+    """Lookups in TMDB's catalogue, with titles in English."""
+
+    def __init__(self, config: Config):
+        self._url = config.tmdb_url
+        self._timeout = config.tmdb_timeout
+        self._token = _read_token(config.tmdb_token)
+
+    def search(self, kind: str, query: str, year: int | None) -> list[dict]:
+        """The series ("tv") or films ("movie") that match a name."""
+        parameters = {"query": query}
+        if year is not None:
+            parameters[TMDB_YEAR_PARAMETERS[kind]] = year
+        shape = {"results": [_title_shape(kind)]}
+        return self._get(f"/3/search/{kind}", f"{kind} titles for {query}", shape,
+                         parameters)["results"]
+
+    def series(self, tmdb_id: int) -> dict:
+        shape = {**_title_shape("tv"), "seasons": [{"season_number": int, "episode_count": int}]}
+        return self._get(f"/3/tv/{tmdb_id}", f"series {tmdb_id}", shape)
+
+    def season(self, tmdb_id: int, number: int) -> dict:
+        return self._get(f"/3/tv/{tmdb_id}/season/{number}",
+                         f"season {number} of series {tmdb_id}",
+                         {"episodes": [{"episode_number": int}]})
+
+    def movie(self, tmdb_id: int) -> dict:
+        return self._get(f"/3/movie/{tmdb_id}", f"film {tmdb_id}", _title_shape("movie"))
+
+    def _get(self, path: str, what: str, shape: dict, parameters: dict | None = None) -> dict:
+        """The reply to one lookup, refused unless it has the shape relied on."""
+        failed = f"TMDB lookup of {what} failed"
+        query = urllib.parse.urlencode({**(parameters or {}), "language": "en-US"})
+        request = urllib.request.Request(f"{self._url}{path}?{query}")
+        # Not carried over by a redirect, so the token goes to no other address.
+        request.add_unredirected_header("Authorization", f"Bearer {self._token}")
+        # No error below keeps its cause, which can quote what the server sent, and a
+        # server can send the token back.
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                reply = json.load(response)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code == 401:
+                raise OrganizeError("TMDB rejected the token") from None
+            if error.code == 404:
+                raise NotOnTmdb(f"{failed}: not on TMDB") from None
+            reason = ("too many requests, try again later" if error.code == 429
+                      else f"TMDB answered with HTTP status {error.code}")
+            raise OrganizeError(f"{failed}: {reason}") from None
+        except OSError as error:
+            # URLError wraps what went wrong; a failure while the reply is read comes bare.
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            raise OrganizeError(f"{failed}: {reason}") from None
+        except http.client.HTTPException:
+            raise OrganizeError(f"{failed}: the reply was cut short or garbled") from None
+        except ValueError:
+            reply = None  # not JSON, or not text
+        if not _has_shape(reply, shape):
+            raise OrganizeError(f"{failed}: the reply was not the JSON expected")
+        return reply
+
+
+def _year(date: str | None) -> str:
+    """The year of a TMDB date, or nothing if there is no date."""
+    return (date or "")[:4]
+
+
+def _episode_problems(title: Title, label: str, tmdb: Tmdb) -> list[str]:
+    """Episodes the plan uses that TMDB does not list. A range is checked at both ends."""
+    used = {}  # the episode numbers the plan uses, by season
+    for file in title.files:
+        numbers = _episodes(file)
+        used.setdefault(file.season, set()).update((numbers[0], numbers[-1]))
+    problems = []
+    for season, numbers in used.items():
+        try:
+            episodes = tmdb.season(title.tmdb_id, season)["episodes"]
+        except NotOnTmdb:
+            problems.append(f"{label}: season {season} is not on TMDB")
+            continue
+        missing = numbers - {episode["episode_number"] for episode in episodes}
+        problems += [f"{label}: S{season:02d}E{number:02d} is not on TMDB"
+                     for number in sorted(missing)]
+    return problems
+
+
+def _title_problems(title: Title, tmdb: Tmdb) -> list[str]:
+    """Where one title of a plan differs from TMDB's account of its ID."""
+    label = f"{title.title} ({title.year}) [tmdbid-{title.tmdb_id}]"
+    kind = "tv" if title.kind in SERIES_KINDS else "movie"
+    try:
+        found = tmdb.series(title.tmdb_id) if kind == "tv" else tmdb.movie(title.tmdb_id)
+    except NotOnTmdb:
+        return [f"{label}: the ID is not on TMDB"]
+    name_key, _, date_key = TMDB_TITLE_KEYS[kind]
+    problems = []
+    if clean_title(found[name_key]) != clean_title(title.title):
+        problems.append(f"{label}: the title on TMDB is {_printable(found[name_key])}")
+    year = _year(found.get(date_key))
+    if year != str(title.year):
+        problems.append(f"{label}: the year on TMDB is {_printable(year) or '-'}")
+    if kind == "tv":
+        problems += _episode_problems(title, label, tmdb)
+    return problems
+
+
+def check_names(plan: Plan, tmdb: Tmdb) -> list[str]:
+    """Where the plan's titles, years and episode numbers differ from TMDB's."""
+    return [problem for title in plan.titles for problem in _title_problems(title, tmdb)]
+
+
 def review_code(plan: Plan, links: list[Link]) -> str:
     """A short code for a plan and what it would link, so only what was reviewed is applied."""
     reviewed = [asdict(plan), [[str(link.source.resolve()), str(link.destination.resolve())]
@@ -877,6 +1043,43 @@ def _run_ignore(args: argparse.Namespace, config: Config) -> None:
     print(_printable(f"{'ignored' if ignored else 'no longer ignored'}: {args.name}"))
 
 
+def _result_line(*values) -> str:
+    """One result on one line, with - for anything TMDB leaves empty."""
+    return _printable("  ".join("-" if value in (None, "") else str(value) for value in values))
+
+
+def _title_line(kind: str, found: dict) -> str:
+    name_key, original_key, date_key = TMDB_TITLE_KEYS[kind]
+    return _result_line(found["id"], found[name_key], found.get(original_key),
+                        _year(found.get(date_key)))
+
+
+def _print_results(lines: Iterable[str]) -> None:
+    print("\n".join(lines) or "no results")
+
+
+def _run_search(args: argparse.Namespace, config: Config) -> None:
+    results = Tmdb(config).search(args.kind, args.query, args.year)
+    _print_results(_title_line(args.kind, found) for found in results)
+
+
+def _run_series(args: argparse.Namespace, config: Config) -> None:
+    seasons = Tmdb(config).series(args.id)["seasons"]
+    _print_results(_result_line(f"season {season['season_number']}",
+                                f"episodes: {season['episode_count']}") for season in seasons)
+
+
+def _run_season(args: argparse.Namespace, config: Config) -> None:
+    episodes = Tmdb(config).season(args.id, args.number)["episodes"]
+    _print_results(_result_line(episode["episode_number"], episode.get("name"),
+                                episode.get("air_date"), episode.get("runtime"))
+                   for episode in episodes)
+
+
+def _run_movie(args: argparse.Namespace, config: Config) -> None:
+    _print_results([_title_line("movie", Tmdb(config).movie(args.id))])
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str):
         # A usage message can repeat a name, such as one typed without quotes.
@@ -887,8 +1090,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="organize.py", description=__doc__)
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
-    def command(name, run, summary):
-        subparser = commands.add_parser(name, help=summary, description=summary)
+    def command(name, run, summary, group=commands):
+        subparser = group.add_parser(name, help=summary, description=summary)
         subparser.set_defaults(run=run)
         return subparser
 
@@ -903,6 +1106,22 @@ def _parser() -> argparse.ArgumentParser:
                           ("unignore", "list an ignored download again")):
         command(name, _run_ignore, summary).add_argument(
             "name", metavar="NAME", help="its name in the downloads folder")
+    summary = "look up titles on TMDB"
+    tmdb = commands.add_parser("tmdb", help=summary, description=summary)
+    lookups = tmdb.add_subparsers(dest="lookup", metavar="LOOKUP", required=True)
+    for name, kind, summary in (("search-tv", "tv", "find series by name"),
+                                ("search-movie", "movie", "find films by name")):
+        search = command(name, _run_search, summary, lookups)
+        search.set_defaults(kind=kind)
+        search.add_argument("query", metavar="QUERY", help="the name to look for")
+        search.add_argument("--year", metavar="Y", type=int, help="only titles of this year")
+    series = command("series", _run_series, "show the seasons of a series", lookups)
+    series.add_argument("id", metavar="ID", type=int, help="the series' TMDB ID")
+    season = command("season", _run_season, "show the episodes of a season", lookups)
+    season.add_argument("id", metavar="ID", type=int, help="the series' TMDB ID")
+    season.add_argument("number", metavar="N", type=int, help="the season number, 0 for specials")
+    movie = command("movie", _run_movie, "show a film", lookups)
+    movie.add_argument("id", metavar="ID", type=int, help="the film's TMDB ID")
     return parser
 
 
