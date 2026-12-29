@@ -146,6 +146,62 @@ def without(fields, key):
     return {name: value for name, value in fields.items() if name != key}
 
 
+# A download of twelve episodes, each with two subtitles, a film, and files to leave out.
+LONG_DOWNLOAD = "[Group] Example Saga [01-12]"
+
+
+def long_name(number) -> str:
+    return f"[Group] Example Saga [{number:02d}]"
+
+
+def long_files(numbers=range(1, 13)) -> list[dict]:
+    """The long download's episodes, each as its video and then its two subtitles.
+
+    numbers says which numbered file episodes 1, 2, 3 and so on come from.
+    """
+    return [{"source": f"{long_name(number)}{suffix}{extension}", "season": 1, "episode": episode,
+             "suffix": suffix}
+            for episode, number in enumerate(numbers, 1)
+            for suffix, extension in (("", ".mkv"), (".sc", ".ass"), (".tc", ".ass"))]
+
+
+LONG_FILES = {source: b"data" for source in (
+    *(file["source"] for file in long_files()), "Afterglow.mkv", "menu/menu 01.mkv",
+    "menu/menu 02.mkv", "SP/特典 02.mkv", "cover.jpg", "fonts.zip", "readme.txt",
+    "scans/01.jpg", "scans/02.jpg")}
+LONG_PLAN = {
+    "download": LONG_DOWNLOAD,
+    "titles": [{**SERIES, "files": long_files()}, FILM],
+    "skipped": [{"reason": "menus", "sources": ["menu/"]},
+                {"reason": "not on TMDB", "sources": ["SP/特典 02.mkv"]}],
+}
+# What the owner reads before approving that plan.
+LONG_REVIEW = """\
+[Group] Example Saga [01-12]  ->  2 titles
+
+anime/Example Saga (2002) [tmdbid-11111]/Season 01/    12 episodes, 24 subtitles
+  S01E01.mkv  <-  [Group] Example Saga [01].mkv
+  ...
+  S01E12.mkv  <-  [Group] Example Saga [12].mkv
+
+movies/Example Saga Afterglow (2006) [tmdbid-22222]/    1 film
+  Example Saga Afterglow (2006) [tmdbid-22222].mkv  <-  Afterglow.mkv
+
+Skipped (3): 2 menus, 1 not on TMDB
+  not on TMDB: SP/特典 02.mkv
+Other files not added: 5
+
+Review code: {code}
+"""
+UNCONFIRMED = "allow_untracked is set, so this download is not confirmed finished"
+
+
+def numbered(*sources) -> list[dict]:
+    """Plan entries that make these files episodes 1, 2, 3 and so on of season 1."""
+    return [{"source": source, "season": 1, "episode": number}
+            for number, source in enumerate(sources, 1)]
+
+
 class Sandbox(unittest.TestCase):
     """A throwaway home folder with empty libraries, which is also the working folder."""
 
@@ -800,6 +856,14 @@ class ApplySandbox(CheckSandbox):
 
     def statuses(self) -> list[str]:
         return [batch.status for batch in organize.load_batches(self.config)]
+
+    def lock_is_taken(self) -> bool:
+        with (self.config.state / "lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
 
 
 class ReviewCodeTest(ApplySandbox):
@@ -1660,6 +1724,7 @@ class EscapingTest(CommandSandbox):
 class UsageTest(Sandbox):
     COMMANDS = {
         "list": "show the downloads that still need organizing",
+        "review": "check a plan and show what it would link",
         "apply": "link the files of a reviewed plan into the library",
         "undo": "take a batch's links out of the library",
         "ignore": "leave a download out of the list",
@@ -1698,7 +1763,7 @@ class UsageTest(Sandbox):
         self.assert_help_describes(self.LOOKUPS, "tmdb")
 
     def test_usage_errors_exit_with_2(self):
-        for argv in ((), ("nonsense",), ("apply",), ("apply", "plan.json"), ("undo",), ("tmdb",),
+        for argv in ((), ("nonsense",), ("review",), ("apply",), ("apply", "plan.json"), ("undo",), ("tmdb",),
                      ("tmdb", "nonsense"), ("tmdb", "search-tv"), ("tmdb", "series", "one"),
                      ("tmdb", "season", "1"), ("tmdb", "search-movie", "Saga", "--year", "last")):
             with self.subTest(argv):
@@ -1836,14 +1901,6 @@ class LockTest(ApplySandbox):
         self.assertEqual(outcome, [None])
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
                          ["Film.mkv", PLAN["download"]])
-
-    def lock_is_taken(self) -> bool:
-        with (self.config.state / "lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            return False
 
     def test_list_waits_for_a_running_apply_and_calls_nothing_interrupted(self):
         release, first, _ = self.stop_at("os.link", self.prepare_apply())  # its record says applying
@@ -2315,6 +2372,512 @@ class TmdbCommandTest(TmdbSandbox):
                      ("season", "11111", "1"), ("movie", "22222")):
             self.output_of("tmdb", *argv)
         self.assertFalse(self.config.state.exists())
+
+
+class ListingSandbox(ApplySandbox):
+    """Renders reviews with no problems to report."""
+
+    def review(self, full=False, **overrides) -> str:
+        return organize.render_review(self.load(**overrides), self.config, [], full)
+
+    def code(self, **overrides) -> str:
+        plan = self.load(**overrides)
+        return organize.review_code(plan, organize.plan_links(plan, self.config))
+
+
+class CollapsingTest(ListingSandbox):
+    """Which lines of a season a review prints, and which it leaves to their neighbours."""
+
+    def lines(self, files, full=False) -> list[str]:
+        """The file lines of a review of one series, from a download of just these files."""
+        name = f"season {len(self.torrents)}"
+        self.add_download(name, {file["source"]: b"data" for file in files})
+        review = self.review(full, download=name, skipped=[], **only(SERIES, files=files))
+        return [line.removeprefix("  ") for line in review.splitlines() if line.startswith("  ")]
+
+    def assert_listed(self, files, *expected):
+        self.assertEqual(self.lines(files), list(expected))
+
+    def test_a_run_of_three_or_more_shows_its_ends(self):
+        self.assert_listed(numbered("Show 01.mkv", "Show 02.mkv"),
+                           "S01E01.mkv  <-  Show 01.mkv", "S01E02.mkv  <-  Show 02.mkv")
+        self.assert_listed(numbered("Show 01.mkv", "Show 02.mkv", "Show 03.mkv"),
+                           "S01E01.mkv  <-  Show 01.mkv", "...", "S01E03.mkv  <-  Show 03.mkv")
+
+    def test_full_collapses_no_run(self):
+        self.assertEqual(self.lines(numbered("Show 1.mkv", "Show 2.mkv", "Show 3.mkv"), full=True), [
+            "S01E01.mkv  <-  Show 1.mkv", "S01E02.mkv  <-  Show 2.mkv",
+            "S01E03.mkv  <-  Show 3.mkv"])
+
+    def test_every_number_stays_the_same_or_rises_by_one(self):
+        for case, sources in {
+            "digits that roll over": ("Show 09.mkv", "Show 10.mkv", "Show 11.mkv"),
+            "no leading zero": ("Show 9.mkv", "Show 10.mkv", "Show 11.mkv"),
+            "a number that stays": ("Show 2 - 01.mkv", "Show 2 - 02.mkv", "Show 2 - 03.mkv"),
+            "two numbers that rise": ("Disc 1 - 01.mkv", "Disc 2 - 02.mkv", "Disc 3 - 03.mkv"),
+            "folders that count along": ("1/Show 01.mkv", "2/Show 02.mkv", "3/Show 03.mkv"),
+        }.items():
+            with self.subTest(case):
+                self.assert_listed(numbered(*sources), f"S01E01.mkv  <-  {sources[0]}", "...",
+                                   f"S01E03.mkv  <-  {sources[2]}")
+
+    def test_a_number_that_jumps_by_two_is_printed(self):
+        self.assert_listed(
+            numbered("Show 01.mkv", "Show 02.mkv", "Show 03.mkv", "Show 05.mkv", "Show 06.mkv",
+                     "Show 07.mkv"),
+            "S01E01.mkv  <-  Show 01.mkv", "...", "S01E03.mkv  <-  Show 03.mkv",
+            "S01E04.mkv  <-  Show 05.mkv", "...", "S01E06.mkv  <-  Show 07.mkv")
+        self.assert_listed(
+            numbered("Disc 1 - 01.mkv", "Disc 3 - 02.mkv", "Disc 5 - 03.mkv"),
+            "S01E01.mkv  <-  Disc 1 - 01.mkv", "S01E02.mkv  <-  Disc 3 - 02.mkv",
+            "S01E03.mkv  <-  Disc 5 - 03.mkv")
+
+    def test_a_gap_in_the_episodes_is_printed(self):
+        files = [{"source": f"Show {index}.mkv", "season": 1, "episode": episode}
+                 for index, episode in enumerate((1, 2, 3, 5, 6, 7), 1)]
+        self.assert_listed(
+            files,
+            "S01E01.mkv  <-  Show 1.mkv", "...", "S01E03.mkv  <-  Show 3.mkv",
+            "S01E05.mkv  <-  Show 4.mkv", "...", "S01E07.mkv  <-  Show 6.mkv")
+
+    def test_a_changed_extension_is_printed(self):
+        self.assert_listed(
+            numbered("Show 1.mkv", "Show 2.mkv", "Show 3.mkv", "Show 4.mp4", "Show 5.mp4",
+                     "Show 6.mp4"),
+            "S01E01.mkv  <-  Show 1.mkv", "...", "S01E03.mkv  <-  Show 3.mkv",
+            "S01E04.mp4  <-  Show 4.mp4", "...", "S01E06.mp4  <-  Show 6.mp4")
+
+    def test_a_language_tag_on_one_video_is_printed(self):
+        files = numbered(*(f"Show {number}.mkv" for number in range(1, 6)))
+        files[2]["suffix"] = ".en"
+        self.assert_listed(
+            files,
+            "S01E01.mkv  <-  Show 1.mkv", "S01E02.mkv  <-  Show 2.mkv",
+            "S01E03.en.mkv  <-  Show 3.mkv",
+            "S01E04.mkv  <-  Show 4.mkv", "S01E05.mkv  <-  Show 5.mkv")
+
+    def test_a_file_holding_two_episodes_never_collapses(self):
+        files = [{"source": f"Show {index}.mkv", "season": 1, "episode": episode}
+                 for index, episode in enumerate((1, 2, 3, 4, 6, 7, 8), 1)]
+        files[3]["episode_end"] = 5
+        self.assert_listed(
+            files,
+            "S01E01.mkv  <-  Show 1.mkv", "...", "S01E03.mkv  <-  Show 3.mkv",
+            "S01E04-E05.mkv  <-  Show 4.mkv",
+            "S01E06.mkv  <-  Show 5.mkv", "...", "S01E08.mkv  <-  Show 7.mkv")
+
+    def test_names_that_differ_in_more_than_numbers_are_printed(self):
+        self.assert_listed(
+            numbered("Show 01.mkv", "Show 02.mkv", "Show 03v2.mkv", "Show 04.mkv", "Show 05.mkv",
+                     "Show 06.mkv"),
+            "S01E01.mkv  <-  Show 01.mkv", "S01E02.mkv  <-  Show 02.mkv",
+            "S01E03.mkv  <-  Show 03v2.mkv",
+            "S01E04.mkv  <-  Show 04.mkv", "...", "S01E06.mkv  <-  Show 06.mkv")
+
+    def test_names_in_which_no_number_rises_are_all_printed(self):
+        self.assert_listed(
+            numbered("Show [1A2B3C4D].mkv", "Show [2B3C4D5E].mkv", "Show [3C4D5E6F].mkv"),
+            "S01E01.mkv  <-  Show [1A2B3C4D].mkv", "S01E02.mkv  <-  Show [2B3C4D5E].mkv",
+            "S01E03.mkv  <-  Show [3C4D5E6F].mkv")
+
+    def test_checksum_tags_still_collapse(self):
+        self.assert_listed(
+            numbered("Show 01 [8F2C11AA].mkv", "Show 02 [00000000].mkv", "Show 03 [9e1d42b7].mkv"),
+            "S01E01.mkv  <-  Show 01 [8F2C11AA].mkv", "...",
+            "S01E03.mkv  <-  Show 03 [9e1d42b7].mkv")
+
+    def test_break_in_run_is_printed(self):
+        # Episodes 6 and 7 are swapped, subtitles and all.
+        files = long_files([1, 2, 3, 4, 5, 7, 6, 8, 9, 10, 11, 12])
+        self.assert_listed(
+            files,
+            f"S01E01.mkv  <-  {long_name(1)}.mkv", "...", f"S01E05.mkv  <-  {long_name(5)}.mkv",
+            f"S01E06.mkv  <-  {long_name(7)}.mkv", f"S01E07.mkv  <-  {long_name(6)}.mkv",
+            f"S01E08.mkv  <-  {long_name(8)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv")
+
+    def test_mismatched_subtitle_is_printed(self):
+        files = long_files()
+        files[7] = {**files[7], "source": f"{long_name(4)}.sc.ass"}  # episode 3's
+        self.assert_listed(
+            files,
+            f"S01E01.mkv  <-  {long_name(1)}.mkv", f"S01E02.mkv  <-  {long_name(2)}.mkv",
+            f"S01E03.mkv  <-  {long_name(3)}.mkv", f"S01E03.sc.ass  <-  {long_name(4)}.sc.ass",
+            f"S01E04.mkv  <-  {long_name(4)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv")
+
+    def test_no_run_passes_over_a_video_with_a_line_below_it(self):
+        files = long_files()
+        files[16] = {**files[16], "source": f"{long_name(7)}.sc.ass"}  # episode 6's
+        self.assert_listed(
+            files,
+            f"S01E01.mkv  <-  {long_name(1)}.mkv", "...", f"S01E05.mkv  <-  {long_name(5)}.mkv",
+            f"S01E06.mkv  <-  {long_name(6)}.mkv", f"S01E06.sc.ass  <-  {long_name(7)}.sc.ass",
+            f"S01E07.mkv  <-  {long_name(7)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv")
+
+    def test_a_subtitle_or_audio_line_is_left_out_only_if_named_after_its_video(self):
+        for case, video, other, printed in (
+            ("the same name", "Show 1.mkv", "Show 1.ass", False),
+            ("with a tag", "Show 1.mkv", "Show 1.sc.ass", False),
+            ("in the same folder", "SP/Show 1.mkv", "SP/Show 1.ass", False),
+            ("audio", "Show 1.mkv", "Show 1.mka", False),
+            ("a longer number", "Show 1.mkv", "Show 10.ass", True),
+            ("in another folder", "Show 1.mkv", "Subs/Show 1.ass", True),
+            ("outside the video's folder", "SP/Show 1.mkv", "Show 1.ass", True),
+            ("part of the name", "Show 1.x.mkv", "Show 1.ass", True),
+            ("audio of another file", "Show 1.mkv", "Show 2.mka", True),
+        ):
+            with self.subTest(case):
+                extension = Path(other).suffix
+                self.assert_listed(
+                    [*numbered(video), {"source": other, "season": 1, "episode": 1}],
+                    f"S01E01.mkv  <-  {video}",
+                    *([f"S01E01{extension}  <-  {other}"] if printed else []))
+
+    def test_a_subtitle_of_other_episodes_than_the_video_is_printed(self):
+        # Named after the video, so only the numbers tell them apart.
+        video = {"source": "Show.mkv", "season": 1, "episode": 2, "episode_end": 3}
+        video_line = "S01E02-E03.mkv  <-  Show.mkv"
+        for numbers, expected in (
+            ({"season": 1, "episode": 2}, ["S01E02.ass  <-  Show.ass", video_line]),
+            ({"season": 1, "episode": 3}, [video_line, "S01E03.ass  <-  Show.ass"]),
+            ({"season": 2, "episode": 2, "episode_end": 3},
+             [video_line, "S02E02-E03.ass  <-  Show.ass"]),
+        ):
+            with self.subTest(numbers):
+                self.assert_listed([video, {"source": "Show.ass", **numbers}], *expected)
+
+    def test_subtitles_without_a_video_never_collapse(self):
+        self.assert_listed(
+            numbered("Show 1.ass", "Show 2.ass", "Show 3.ass"),
+            "S01E01.ass  <-  Show 1.ass", "S01E02.ass  <-  Show 2.ass",
+            "S01E03.ass  <-  Show 3.ass")
+
+    def test_every_line_is_printed_when_two_videos_share_an_episode(self):
+        files = [{"source": source, "season": 1, "episode": 1}
+                 for source in ("a.mkv", "a.ass", "b.mkv")]
+        self.assert_listed(
+            files,
+            "S01E01.mkv  <-  a.mkv", "S01E01.mkv  <-  b.mkv", "S01E01.ass  <-  a.ass")
+
+    def test_a_planned_file_of_another_kind_is_printed(self):
+        files = [{"source": source, "season": 1, "episode": 1}
+                 for source in ("Show.mkv", "Show.nfo")]
+        self.assert_listed(files, "S01E01.mkv  <-  Show.mkv", "S01E01.nfo  <-  Show.nfo")
+
+
+class ReviewLayoutTest(ListingSandbox):
+    """What a review says besides which file becomes which."""
+
+    def test_sections_follow_the_plan_then_the_seasons_then_the_episodes(self):
+        self.add_download("mixed", {name: b"data" for name in ("f.mkv", "a.mkv", "b.mkv", "s.mkv")})
+        (self.config.libraries["movies"] / "Old Name (2006) [tmdbid-22222]").mkdir()
+        overrides = {"download": "mixed", "skipped": [], "titles": [
+            {**FILM, "files": [{"source": "f.mkv"}]},
+            {**SERIES, "files": [{"source": "b.mkv", "season": 1, "episode": 2},
+                                 {"source": "s.mkv", "season": 0, "episode": 1},
+                                 {"source": "a.mkv", "season": 1, "episode": 1}]}]}
+        self.assertEqual(self.review(**overrides), "\n".join([
+            "mixed  ->  2 titles",
+            "",
+            "movies/Old Name (2006) [tmdbid-22222]/    1 film",
+            "  Old Name (2006) [tmdbid-22222].mkv  <-  f.mkv",
+            "",
+            f"{SAGA_FOLDER}/Season 00/    1 episode",
+            "  S00E01.mkv  <-  s.mkv",
+            "",
+            f"{SAGA_FOLDER}/Season 01/    2 episodes",
+            "  S01E01.mkv  <-  a.mkv",
+            "  S01E02.mkv  <-  b.mkv",
+            "",
+            f"Review code: {self.code(**overrides)}"]))
+
+    def heading(self, title, *files) -> str:
+        """The heading of the only section of a review of these files."""
+        name = f"counted {len(self.torrents)}"
+        self.add_download(name, {file["source"]: b"data" for file in files})
+        review = self.review(download=name, skipped=[], **only(title, files=list(files)))
+        self.assertEqual(review.splitlines()[0], f"{name}  ->  1 title")
+        return review.splitlines()[2]
+
+    def test_counts_say_what_each_section_adds(self):
+        def of(source, episode=1, **more):
+            return {"source": source, "season": 1, "episode": episode, **more}
+
+        season = f"{SAGA_FOLDER}/Season 01/"
+        for files, counts in (
+            ([of("a.mkv")], "    1 episode"),
+            ([of("a.mkv", episode_end=2)], "    2 episodes"),
+            ([of("a.mkv"), of("a.ass"), of("a.mka")], "    1 episode, 1 subtitle, 1 audio file"),
+            ([of("a.mkv"), of("b.mkv", 2, episode_end=3), of("a.ssa"), of("b.SRT", 2),
+              of("a.mka"), of("b.MKA", 2)], "    3 episodes, 2 subtitles, 2 audio files"),
+            ([of("a.ass"), of("b.ass", 2)], "    2 subtitles"),
+            # An episode two videos would fill is one episode, however they overlap.
+            ([of("a.mkv"), of("b.mkv")], "    1 episode"),
+            ([of("a.mkv", episode_end=3), of("b.mkv", 2), of("c.mkv", 3, episode_end=4)],
+             "    4 episodes"),
+            ([of("a.nfo")], ""),
+        ):
+            with self.subTest(counts):
+                self.assertEqual(self.heading(SERIES, *files), season + counts)
+        self.assertEqual(self.heading(FILM, {"source": "a.mkv"}, {"source": "a.ass"}),
+                         f"{FILM_FOLDER}/    1 film, 1 subtitle")
+
+    def test_a_plan_with_no_titles_counts_none(self):
+        review = self.review(titles=[], skipped=[])
+        self.assertEqual(review.splitlines()[:3],
+                         [PLAN["download"], "", "Other files not added: 9"])
+
+    def test_skipped_files_are_counted_once_and_by_reason(self):
+        self.add_download("extras", {name: b"data" for name in (
+            "a.mkv", "menu/1.mkv", "menu/notes.txt", "menu/art/2.jpg", "x/特典.mkv", "x/other.mkv",
+            "pv.mkv", "cover.jpg")})
+        review = self.review(download="extras", **only(SERIES, files=[EPISODE]), skipped=[
+            {"reason": "menus", "sources": ["menu/"]},
+            {"reason": "not on TMDB", "sources": ["x/"]},
+            {"reason": "previews", "sources": ["pv.mkv"]},
+            {"reason": "menus", "sources": ["menu/1.mkv", "menu/art/"]},
+            {"reason": "not on TMDB", "sources": ["pv.mkv"]}])
+        self.assertEqual(review.split("\n\n")[2].splitlines(), [
+            "Skipped (6): 3 menus, 2 not on TMDB, 1 previews",
+            "  not on TMDB: x/",
+            "  not on TMDB: pv.mkv",
+            "Other files not added: 1"])
+
+    def test_nothing_skipped_or_left_over_is_not_mentioned(self):
+        self.add_download("Afterglow.mkv", {"Afterglow.mkv": b"data"})
+        overrides = {"download": "Afterglow.mkv", "skipped": [], **only(FILM)}
+        self.assertEqual(self.review(**overrides), "\n".join([
+            "Afterglow.mkv  ->  1 title",
+            "",
+            f"{FILM_FOLDER}/    1 film",
+            "  Example Saga Afterglow (2006) [tmdbid-22222].mkv  <-  Afterglow.mkv",
+            "",
+            f"Review code: {self.code(**overrides)}"]))
+
+
+class ReviewCommandTest(TmdbSandbox):
+    def review_arguments(self, *flags, **overrides) -> tuple[str, ...]:
+        return ("review", str(self.write_plan(**overrides)), *flags)
+
+    def refused(self, *flags, **overrides) -> list[str]:
+        """The lines of a review that finds problems, and so gives no code."""
+        status, out, err = self.run_command(*self.review_arguments(*flags, **overrides))
+        self.assertEqual((status, err), (1, ""), out)
+        lines = out.splitlines()
+        self.assertIn("Cannot apply yet:", lines)
+        self.assertEqual([line for line in lines if line.startswith("Review code")], [])
+        return lines
+
+    def test_review_matches_sample(self):
+        self.add_download(LONG_DOWNLOAD, LONG_FILES)
+        self.replies["/3/tv/11111/season/1"] = season_reply(12)
+        arguments = self.review_arguments(**LONG_PLAN)
+        plan = organize.load_plan(Path(arguments[1]))
+        code = organize.review_code(plan, organize.plan_links(plan, self.config))
+        self.assertEqual(self.run_command(*arguments), (0, LONG_REVIEW.format(code=code), ""))
+
+    def test_review_code_is_accepted_by_apply(self):
+        path = str(self.write_plan())
+        code = self.output_of("review", path)[-1].removeprefix("Review code: ")
+        self.assertRegex(code, r"\A[0-9a-f]{8}\Z")
+        self.output_of("apply", path, code)
+        sources = [file["source"] for title in PLAN["titles"] for file in title["files"]]
+        for source, destination in zip(sources, SAGA_LINKS, strict=True):
+            self.assertTrue(os.path.samefile(self.saga / source, self.home / "watch" / destination))
+
+    def test_full_prints_every_file(self):
+        arguments = self.review_arguments("--full")
+        code = self.apply_arguments()[2]
+        self.assertEqual(self.output_of(*arguments), [
+            f"{PLAN['download']}  ->  2 titles",
+            "",
+            f"{SAGA_FOLDER}/Season 00/    1 episode",
+            "  S00E04.mkv  <-  SP/特典 01.mkv",
+            "",
+            f"{SAGA_FOLDER}/Season 01/    3 episodes, 1 subtitle",
+            "  S01E01.mkv  <-  [Group] Example Saga [01].mkv",
+            "  S01E01.sc.ass  <-  [Group] Example Saga [01].sc.ass",
+            "  S01E02-E03.mkv  <-  [Group] Example Saga [02-03].mkv",
+            "",
+            f"{FILM_FOLDER}/    1 film",
+            "  Example Saga Afterglow (2006) [tmdbid-22222].mkv  <-  Afterglow.mkv",
+            "",
+            "Skipped (1): 1 menus",
+            "  menus: menu/menu 01.mkv",
+            "Other files not added: 3",
+            "  cover.jpg",
+            "  fonts.zip",
+            "  readme.txt",
+            "",
+            f"Review code: {code}"])
+
+    def test_full_leaves_no_run_collapsed(self):
+        self.add_download(LONG_DOWNLOAD, LONG_FILES)
+        self.replies["/3/tv/11111/season/1"] = season_reply(12)
+        lines = self.output_of(*self.review_arguments("--full", **LONG_PLAN))
+        self.assertNotIn("  ...", lines)
+        planned = [line.partition("  <-  ")[2] for line in lines if "  <-  " in line]
+        self.assertEqual(planned, [*(file["source"] for file in long_files()), "Afterglow.mkv"])
+        for line in ("  menus: menu/menu 01.mkv", "  menus: menu/menu 02.mkv",
+                     "  not on TMDB: SP/特典 02.mkv", "  scans/02.jpg"):
+            self.assertIn(line, lines)
+
+    def test_problems_replace_the_code(self):
+        self.add_saga(complete=False)
+        arguments = self.review_arguments(questions=["Special or film?"])
+        status, out, err = self.run_command(*arguments)
+        self.assertEqual((status, err), (1, ""))
+        self.assertNotIn("Review code", out)
+        self.assertNotIn(self.apply_arguments(questions=["Special or film?"])[2], out)
+        lines = out.splitlines()
+        self.assertIn("  S00E04.mkv  <-  SP/特典 01.mkv", lines)
+        self.assertEqual(lines[-6:], [
+            "Other files not added: 3",
+            "",
+            "? Special or film?",
+            "Cannot apply yet:",
+            "- open question: Special or film?",
+            f"- {PLAN['download']} is not finished downloading"])
+
+    def test_problems_with_the_files_and_with_the_names_are_joined(self):
+        self.add_saga(complete=False)
+        lines = self.refused(titles=[SERIES, {**FILM, "year": 2007}])
+        self.assertEqual(lines[-3:], [
+            "Cannot apply yet:",
+            f"- {PLAN['download']} is not finished downloading",
+            "- Example Saga: Afterglow (2007) [tmdbid-22222]: the year on TMDB is 2006"])
+
+    def test_a_tmdb_failure_is_one_more_problem(self):
+        self.add_saga(complete=False)
+        closed = socket.socket()
+        self.addCleanup(closed.close)
+        closed.bind(("127.0.0.1", 0))  # held but not listening, so connecting is refused
+        working, config = dict(self.replies), self.config
+        refused_url = f"http://127.0.0.1:{closed.getsockname()[1]}"
+
+        def break_the_token():
+            self.save_token(f"{TOKEN}\n", 0o644)
+
+        def reject_the_token():
+            self.replies["/3/tv/11111"] = 401
+
+        def limit_the_rate():
+            self.replies["/3/movie/22222"] = 429
+
+        def cut_the_network():
+            self.config = dataclasses.replace(config, tmdb_url=refused_url)
+
+        for break_tmdb, problem in (
+            (break_the_token, "is open to other users"),
+            (reject_the_token, "TMDB rejected the token"),
+            (limit_the_rate, "TMDB lookup of film 22222 failed: too many requests"),
+            (cut_the_network, "Connection refused"),
+        ):
+            with self.subTest(break_tmdb.__name__):
+                self.replies, self.config = dict(working), config
+                self.save_token(f"{TOKEN}\n")
+                break_tmdb()
+                lines = self.refused()
+                self.assertIn("  S00E04.mkv  <-  SP/特典 01.mkv", lines)
+                header = lines.index("Cannot apply yet:")
+                unfinished, failure = lines[header + 1:]
+                self.assertEqual(unfinished, f"- {PLAN['download']} is not finished downloading")
+                self.assertIn(problem, failure)
+                self.assertTrue(failure.startswith("- "), failure)
+                self.assertNotIn(TOKEN, "\n".join(lines))
+
+    def test_unreachable_rtorrent_stops_the_review(self):
+        self.config = dataclasses.replace(self.config, rtorrent_socket=Path("missing.sock"))
+        self.assertIn("rtorrent", self.error_of(*self.review_arguments()))
+
+    def test_without_the_download_or_a_library_there_is_no_listing(self):
+        self.assertEqual(self.refused(download="Mistyped", questions=["Which?"]), [
+            "Mistyped  ->  2 titles",
+            "",
+            "? Which?",
+            "Cannot apply yet:",
+            "- open question: Which?",
+            "- missing from the downloads folder: Mistyped"])
+        self.config.libraries["movies"].rmdir()
+        for flags in ((), ("--full",)):
+            with self.subTest(flags):
+                self.assertEqual(self.refused(*flags, allow_untracked=True), [
+                    f"{PLAN['download']}  ->  2 titles",
+                    UNCONFIRMED,
+                    "",
+                    "Cannot apply yet:",
+                    f"- the movies library is missing: {self.config.libraries['movies']}"])
+
+    def test_a_plan_with_problem_files_is_still_listed(self):
+        for case, files in {
+            "a source that is not there": [{**EPISODE, "source": "gone.mkv"}],
+            "a source too long for a name": [{**EPISODE, "source": f"{'a' * 300}.mkv"}],
+            "far more episodes than there are": [
+                {**EPISODE, "source": "Afterglow.mkv", "episode_end": 10**20}],
+        }.items():
+            with self.subTest(case):
+                lines = self.refused(**only(SERIES, files=files))
+                self.assertIn(f"  <-  {files[0]['source']}", "\n".join(lines))
+        with self.subTest("a title too long for the filesystem"):
+            lines = self.refused(**only(SERIES, title="长" * 90))
+            self.assertIn("  S00E04.mkv  <-  SP/特典 01.mkv", lines)
+
+    def test_allowed_untracked_download_is_flagged(self):
+        self.add_saga(tracked=False)
+        self.assertEqual(self.output_of(*self.review_arguments(allow_untracked=True))[1], UNCONFIRMED)
+        # It is said whenever the plan allows it, and only then.
+        self.add_saga()
+        self.assertEqual(self.output_of(*self.review_arguments(allow_untracked=True))[1], UNCONFIRMED)
+        self.assertNotIn(UNCONFIRMED, self.output_of(*self.review_arguments()))
+
+    def test_control_characters_are_escaped(self):
+        name = "a\nReview code: 00000000\x1b[2J.mkv"
+        (self.saga / name).write_bytes(b"data")
+        files = [*SERIES["files"], {"source": name, "season": 0, "episode": 1}]
+        status, out, err = self.run_command(
+            *self.review_arguments(titles=[{**SERIES, "files": files}, FILM]))
+        self.assertEqual((status, err), (0, ""), out)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("  S00E01.mkv  <-  a\\nReview code: 00000000\\x1b[2J.mkv\n", out)
+        self.assertEqual(
+            len([line for line in out.splitlines() if line.startswith("Review code")]), 1)
+
+    def test_every_line_of_a_review_is_escaped(self):
+        text = "x\nReview code: 00000000\x1b[2J"
+        shown = r"x\nReview code: 00000000\x1b[2J"
+        (self.saga / f"{text}.txt").write_bytes(b"data")
+        lines = self.refused(
+            "--full", questions=[text],
+            titles=[{**SERIES, "title": f"Saga {text}",
+                     "files": [{**EPISODE, "source": f"{text}.mkv"}]}, FILM],
+            skipped=[{"reason": text, "sources": ["menu/"]}])
+        self.assertNotIn("\x1b", "".join(lines))
+        for line in (f"  S01E01.mkv  <-  {shown}.mkv", f"Skipped (1): 1 {shown}",
+                     f"  {shown}: menu/menu 01.mkv", f"  {shown}.txt", f"? {shown}",
+                     f"- open question: {shown}", f"- missing from the download: {shown}.mkv"):
+            self.assertIn(line, lines)
+        lines = self.refused(download=text, skipped=[{"reason": "not on TMDB", "sources": [text]}])
+        self.assertEqual(lines[0], f"{shown}  ->  2 titles")
+        self.assertIn(f"- missing from the downloads folder: {shown}", lines)
+        (self.config.downloads / text).write_bytes(b"data")
+        lines = self.refused(download=text, skipped=[{"reason": "not on TMDB", "sources": [text]}])
+        self.assertIn(f"  not on TMDB: {shown}", lines)
+
+    def test_only_the_check_holds_the_lock(self):
+        self.write_record("20261227-093000", status="applying")
+        held = []
+
+        def note(opened):
+            if os.path.basename(str(opened)) == "20261227-093000.json":
+                held.append(("record read", self.lock_is_taken()))
+
+        def film(sent):
+            held.append(("TMDB asked", self.lock_is_taken()))
+            return http_reply("200 OK", json.dumps(FILM_REPLY))
+
+        self.before_each("open", note)
+        self.replies["/3/movie/22222"] = film
+        self.output_of(*self.review_arguments())
+        self.assertEqual(held, [("record read", True), ("TMDB asked", False)])
 
 
 if __name__ == "__main__":

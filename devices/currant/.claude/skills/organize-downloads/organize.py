@@ -32,8 +32,12 @@ from xml.parsers.expat import ExpatError
 LIBRARY_KINDS = ("anime", "shows", "movies")
 SERIES_KINDS = ("anime", "shows")  # both number their titles with TMDB's series IDs
 VIDEO_EXTENSIONS = frozenset(".mkv .mp4 .m4v .avi .mov .ts .m2ts .webm .wmv".split())
+SUBTITLE_EXTENSIONS = frozenset(".ass .ssa .srt .vtt .sub .idx .sup".split())
+AUDIO_EXTENSIONS = frozenset((".mka",))  # external audio tracks
 # Everything a plan must either link or skip: video, subtitles and external audio.
-MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | frozenset(".ass .ssa .srt .vtt .sub .idx .sup .mka".split())
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS | AUDIO_EXTENSIONS
+# The reason for skipping whose sources a review names, one by one.
+NOT_ON_TMDB = "not on TMDB"
 BATCH_STATUSES = ("applying", "applied", "undone")
 # What became of a recorded link when it was to be removed. The two reasons for
 # keeping a file are written for the owner.
@@ -381,28 +385,40 @@ def torrent_state(name: str, config: Config, torrents: list[Torrent]) -> str:
     return "untracked"
 
 
-def _is_skipped(source: str, plan: Plan) -> bool:
+def _covers(skip: Skip, source: str) -> bool:
     return any(source.startswith(skipped) if skipped.endswith("/") else source == skipped
-               for skip in plan.skipped for skipped in skip.sources)
+               for skipped in skip.sources)
 
 
-def _media_in(download: Path) -> list[str]:
-    """Every video, subtitle and audio file of a download, as a plan would name it."""
-    if download.is_dir():
-        names = [path.relative_to(download).as_posix()
-                 for path in sorted(download.rglob("*")) if path.is_file()]
-    else:
-        names = [download.name]
-    return [name for name in names if Path(name).suffix.lower() in MEDIA_EXTENSIONS]
+def _is_skipped(source: str, plan: Plan) -> bool:
+    return any(_covers(skip, source) for skip in plan.skipped)
+
+
+def _files_in(download: Path) -> list[str]:
+    """Every file of a download, as a plan would name it."""
+    if not download.is_dir():
+        return [download.name]
+    return [path.relative_to(download).as_posix()
+            for path in sorted(download.rglob("*")) if path.is_file()]
+
+
+def _planned_sources(plan: Plan) -> list[str]:
+    return [file.source for title in plan.titles for file in title.files]
+
+
+def _unaccounted(plan: Plan, download: Path) -> list[str]:
+    """Files of a download that the plan neither links nor skips."""
+    planned = set(_planned_sources(plan))
+    return [name for name in _files_in(download)
+            if name not in planned and not _is_skipped(name, plan)]
 
 
 def _coverage_problems(plan: Plan, download: Path) -> list[str]:
     """Files the plan leaves out, and files it both plans and skips."""
-    planned = [file.source for title in plan.titles for file in title.files]
     return ([f"{source} is both planned and skipped"
-             for source in planned if _is_skipped(source, plan)]
-            + [f"not in the plan: {source}" for source in _media_in(download)
-               if source not in planned and not _is_skipped(source, plan)])
+             for source in _planned_sources(plan) if _is_skipped(source, plan)]
+            + [f"not in the plan: {name}" for name in _unaccounted(plan, download)
+               if Path(name).suffix.lower() in MEDIA_EXTENSIONS])
 
 
 def _episodes(file: MediaFile) -> range:
@@ -718,6 +734,170 @@ def review_code(plan: Plan, links: list[Link]) -> str:
     return hashlib.sha256(json.dumps(reviewed).encode("ascii")).hexdigest()[:8]
 
 
+def _counted(number: int, noun: str) -> str:
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
+def _count_distinct(ranges: Iterable[range]) -> int:
+    """How many numbers the ranges hold between them, however long or overlapping."""
+    count = end = 0
+    for numbers in sorted(ranges, key=lambda numbers: numbers.start):
+        count += max(0, numbers.stop - max(numbers.start, end))
+        end = max(end, numbers.stop)
+    return count
+
+
+def _section_counts(links: list[Link]) -> str:
+    """What one library folder gains, such as "12 episodes, 24 subtitles"."""
+    extensions = [link.source.suffix.lower() for link in links]
+    counts = (
+        # A film fills one place, as an episode does.
+        (_count_distinct(_episodes(link.file) for link in links
+                         if link.source.suffix.lower() in VIDEO_EXTENSIONS),
+         "film" if links[0].file.season is None else "episode"),
+        (sum(extension in SUBTITLE_EXTENSIONS for extension in extensions), "subtitle"),
+        (sum(extension in AUDIO_EXTENSIONS for extension in extensions), "audio file"))
+    return ", ".join(_counted(number, noun) for number, noun in counts if number)
+
+
+def _number_parts(source: str) -> tuple[list[str], list[int]]:
+    """A source as the text around its numbers, and the numbers."""
+    # Checksum tags are left out, because they differ from file to file.
+    parts = re.split(r"(\d+)", re.sub(r"\[[0-9A-Fa-f]{8}\]", "", source))
+    return parts[::2], [int(part) for part in parts[1::2]]
+
+
+def _continues_run(last: Link, link: Link) -> bool:
+    """Whether a video is the episode after the last one, from a file named to match."""
+    earlier, later = last.file, link.file
+    # A film has no episode number to follow on from, and a file holding several
+    # episodes is always shown.
+    if (earlier.season is None or earlier.season != later.season
+            or earlier.episode_end is not None or later.episode_end is not None
+            or later.episode != earlier.episode + 1
+            # The two must get the same ending in the library.
+            or (earlier.suffix, last.source.suffix) != (later.suffix, link.source.suffix)):
+        return False
+    text, numbers = _number_parts(earlier.source)
+    later_text, later_numbers = _number_parts(later.source)
+    steps = {new - old for old, new in zip(numbers, later_numbers)}
+    return text == later_text and 1 in steps and steps <= {0, 1}
+
+
+def _named_after(link: Link, videos: list[Link]) -> bool:
+    """Whether a subtitle or audio file is named after the video for its episodes."""
+    # With two videos for the same episodes, neither line can speak for it.
+    if (len(videos) != 1
+            or link.source.suffix.lower() not in SUBTITLE_EXTENSIONS | AUDIO_EXTENSIONS):
+        return False
+    video = videos[0].file.source
+    return link.file.source.startswith(video.removesuffix(Path(video).suffix) + ".")
+
+
+def _file_lines(links: list[Link], full: bool) -> list[str]:
+    """The lines for the files of one library folder, in episode order.
+
+    Unless full, a subtitle or audio file named after its video has no line of its
+    own, and three or more videos that follow one another are cut to the first and
+    the last.
+    """
+    episodes = {}  # the links for the same episodes, videos first
+    for link in sorted(links, key=lambda link: (
+            _episodes(link.file).start, _episodes(link.file).stop,
+            link.source.suffix.lower() not in VIDEO_EXTENSIONS)):
+        episodes.setdefault(_episodes(link.file), []).append(link)
+    runs = []
+    open_run = False  # whether the last run can take another video
+    for group in episodes.values():
+        videos = [link for link in group if link.source.suffix.lower() in VIDEO_EXTENSIONS]
+        shown = [link for link in group if full or not _named_after(link, videos)]
+        # A video with a line below it is in no run, so that none passes over it.
+        alone = not full and len(videos) == len(shown) == 1
+        if open_run and alone and _continues_run(runs[-1][-1], shown[0]):
+            runs[-1].append(shown[0])
+        else:
+            runs += [[link] for link in shown]
+        open_run = alone
+    lines = []
+    for run in runs:
+        run_lines = [f"  {link.destination.name}  <-  {link.file.source}" for link in run]
+        lines += [run_lines[0], "  ...", run_lines[-1]] if len(run) > 2 else run_lines
+    return lines
+
+
+def _sections(plan: Plan, links: list[Link], config: Config, full: bool) -> list[list[str]]:
+    """The lines for each library folder the plan adds to.
+
+    Titles come in plan order, and the seasons of each in rising order.
+    """
+    folders = {}
+    for link in sorted(links, key=lambda link: (plan.titles.index(link.title),
+                                                link.file.season or 0)):
+        folders.setdefault(link.destination.parent, []).append(link)
+    sections = []
+    for folder, added in folders.items():
+        kind = added[0].title.kind
+        heading = f"{kind}/{folder.relative_to(config.libraries[kind])}/"
+        counts = _section_counts(added)
+        sections.append([f"{heading}    {counts}" if counts else heading,
+                         *_file_lines(added, full)])
+    return sections
+
+
+def _left_out_lines(plan: Plan, download: Path, full: bool) -> list[str]:
+    """What of the download is not added: the files the plan skips, then all the others."""
+    skipped = {skip.reason: [] for skip in plan.skipped}  # in plan order, equal reasons merged
+    for name in _files_in(download):
+        # A file that is covered twice is counted once, under the first reason.
+        skip = next((skip for skip in plan.skipped if _covers(skip, name)), None)
+        if skip:
+            skipped[skip.reason].append(name)
+    lines = []
+    total = sum(map(len, skipped.values()))
+    if total:
+        counts = ", ".join(f"{len(names)} {reason}" for reason, names in skipped.items() if names)
+        lines.append(f"Skipped ({total}): {counts}")
+    if full:
+        lines += [f"  {reason}: {name}" for reason, names in skipped.items() for name in names]
+    else:
+        lines += [f"  {NOT_ON_TMDB}: {source}" for skip in plan.skipped
+                  if skip.reason == NOT_ON_TMDB for source in skip.sources]
+    others = _unaccounted(plan, download)
+    if others:
+        lines.append(f"Other files not added: {len(others)}")
+        if full:
+            lines += [f"  {name}" for name in others]
+    return lines
+
+
+def render_review(plan: Plan, config: Config, problems: list[str], full: bool) -> str:
+    """What the owner reads before approving a plan.
+
+    It ends with the code that apply asks for, or with the problems that keep the
+    plan from having one.
+    """
+    titles = f"  ->  {_counted(len(plan.titles), 'title')}" if plan.titles else ""
+    header = [plan.download + titles]
+    if plan.allow_untracked:
+        header.append("allow_untracked is set, so this download is not confirmed finished")
+    blocks = [header]
+    download = config.downloads / plan.download
+    links = []
+    # Without the download or a library there is nothing to make a listing from.
+    if download.exists() and all(config.libraries[title.kind].is_dir() for title in plan.titles):
+        links = plan_links(plan, config)
+        blocks += _sections(plan, links, config, full)
+        blocks.append(_left_out_lines(plan, download, full))
+    ending = [f"? {question}" for question in plan.questions]
+    if problems:
+        ending += ["Cannot apply yet:", *(f"- {problem}" for problem in problems)]
+    else:
+        ending.append(f"Review code: {review_code(plan, links)}")
+    blocks.append(ending)
+    # Escaped line by line, so that no name can start a line or drive the terminal.
+    return "\n\n".join("\n".join(map(_printable, block)) for block in blocks if block)
+
+
 def _record_path(batch_id: str, config: Config) -> Path:
     return config.state / "batches" / f"{batch_id}.json"
 
@@ -1012,6 +1192,21 @@ def _run_list(args: argparse.Namespace, config: Config) -> None:
             print(f"{hidden} (--all to show)")
 
 
+def _run_review(args: argparse.Namespace, config: Config) -> int:
+    plan = load_plan(args.plan)
+    # Under the lock, so that an apply still going is not taken for an interrupted one.
+    # Released before TMDB is asked, which can be slow.
+    with _locked(config):
+        problems = check_plan(plan, config)
+    try:
+        problems += check_names(plan, Tmdb(config))
+    except OrganizeError as error:
+        # One more problem, so that the rest of the review can still be read.
+        problems.append(str(error))
+    print(render_review(plan, config, problems, args.full))
+    return 1 if problems else 0
+
+
 def _run_apply(args: argparse.Namespace, config: Config) -> None:
     plan = load_plan(args.plan)
     try:
@@ -1097,6 +1292,10 @@ def _parser() -> argparse.ArgumentParser:
 
     listing = command("list", _run_list, "show the downloads that still need organizing")
     listing.add_argument("--all", action="store_true", help="show organized and ignored ones too")
+    reviewing = command("review", _run_review, "check a plan and show what it would link")
+    reviewing.add_argument("plan", metavar="PLAN", type=Path, help="the plan file")
+    reviewing.add_argument("--full", action="store_true",
+                           help="give every file its own line, those not added too")
     applying = command("apply", _run_apply, "link the files of a reviewed plan into the library")
     applying.add_argument("plan", metavar="PLAN", type=Path, help="the plan file")
     applying.add_argument("code", metavar="CODE", help="the code that came with its review")
@@ -1129,11 +1328,11 @@ def main(argv: list[str], config: Config | None = None) -> int:
     """Run one command: 0 when it works, 1 on a problem. argparse exits with 2 on misuse."""
     args = _parser().parse_args(argv)
     try:
-        args.run(args, config or Config.from_home(Path.home()))
+        # A command that returns nothing has simply worked.
+        return args.run(args, config or Config.from_home(Path.home())) or 0
     except (OrganizeError, OSError) as error:
         print(_printable(f"error: {_describe(error)}"), file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
