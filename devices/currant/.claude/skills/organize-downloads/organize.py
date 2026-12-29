@@ -767,8 +767,12 @@ def _number_parts(source: str) -> tuple[list[str], list[int]]:
     return parts[::2], [int(part) for part in parts[1::2]]
 
 
-def _continues_run(last: Link, link: Link) -> bool:
-    """Whether a video is the episode after the last one, from a file named to match."""
+def _rising_numbers(last: Link, link: Link) -> set[int]:
+    """Which numbers of the source rise by one from a video to the next episode's.
+
+    The numbers are told apart by their place in the name. None rise when the second
+    video does not follow on from the first.
+    """
     earlier, later = last.file, link.file
     # A film has no episode number to follow on from, and a file holding several
     # episodes is always shown.
@@ -777,11 +781,21 @@ def _continues_run(last: Link, link: Link) -> bool:
             or later.episode != earlier.episode + 1
             # The two must get the same ending in the library.
             or (earlier.suffix, last.source.suffix) != (later.suffix, link.source.suffix)):
-        return False
+        return set()
     text, numbers = _number_parts(earlier.source)
     later_text, later_numbers = _number_parts(later.source)
-    steps = {new - old for old, new in zip(numbers, later_numbers)}
-    return text == later_text and 1 in steps and steps <= {0, 1}
+    steps = [new - old for old, new in zip(numbers, later_numbers)]
+    if text != later_text or not set(steps) <= {0, 1}:
+        return set()
+    return {place for place, step in enumerate(steps) if step}
+
+
+def _continues_run(run: list[Link], link: Link) -> bool:
+    """Whether a video carries on a run of videos."""
+    rising = _rising_numbers(run[-1], link)
+    # The same numbers must rise all through a run. Were that to change part way, as
+    # in 1-01, 1-02, 2-02, the lines left out could not be guessed from the two shown.
+    return bool(rising) and (len(run) == 1 or rising == _rising_numbers(run[0], run[1]))
 
 
 def _named_after(link: Link, videos: list[Link]) -> bool:
@@ -790,8 +804,11 @@ def _named_after(link: Link, videos: list[Link]) -> bool:
     if (len(videos) != 1
             or link.source.suffix.lower() not in SUBTITLE_EXTENSIONS | AUDIO_EXTENSIONS):
         return False
-    video = videos[0].file.source
-    return link.file.source.startswith(video.removesuffix(Path(video).suffix) + ".")
+    video, name = (source.removesuffix(Path(source).suffix)
+                   for source in (videos[0].file.source, link.file.source))
+    # Only a tag without digits may follow the video's name. A digit there may well
+    # belong to another episode, as in the half episode 05.5 beside 05.
+    return name.startswith(video) and re.fullmatch(r"(\.\D*)?", name.removeprefix(video)) is not None
 
 
 def _file_lines(links: list[Link], full: bool) -> list[str]:
@@ -813,7 +830,7 @@ def _file_lines(links: list[Link], full: bool) -> list[str]:
         shown = [link for link in group if full or not _named_after(link, videos)]
         # A video with a line below it is in no run, so that none passes over it.
         alone = not full and len(videos) == len(shown) == 1
-        if open_run and alone and _continues_run(runs[-1][-1], shown[0]):
+        if open_run and alone and _continues_run(runs[-1], shown[0]):
             runs[-1].append(shown[0])
         else:
             runs += [[link] for link in shown]

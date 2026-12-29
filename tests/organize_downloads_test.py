@@ -2421,6 +2421,23 @@ class CollapsingTest(ListingSandbox):
                 self.assert_listed(numbered(*sources), f"S01E01.mkv  <-  {sources[0]}", "...",
                                    f"S01E03.mkv  <-  {sources[2]}")
 
+    def test_the_same_numbers_rise_all_through_a_run(self):
+        # Else the lines left out could not be guessed from the two that are printed.
+        for case, sources in {
+            "another number takes over": ("1-01.mkv", "1-02.mkv", "2-02.mkv"),
+            "one of two stops": ("Disc 1 - 01.mkv", "Disc 2 - 02.mkv", "Disc 2 - 03.mkv"),
+            "a second one joins": ("Disc 1 - 01.mkv", "Disc 1 - 02.mkv", "Disc 2 - 03.mkv"),
+        }.items():
+            with self.subTest(case):
+                self.assert_listed(numbered(*sources), *(
+                    f"S01E0{number}.mkv  <-  {source}"
+                    for number, source in enumerate(sources, 1)))
+        with self.subTest("the files after the change make a run of their own"):
+            self.assert_listed(
+                numbered("1-01.mkv", "1-02.mkv", "2-02.mkv", "3-02.mkv", "4-02.mkv"),
+                "S01E01.mkv  <-  1-01.mkv", "S01E02.mkv  <-  1-02.mkv",
+                "S01E03.mkv  <-  2-02.mkv", "...", "S01E05.mkv  <-  4-02.mkv")
+
     def test_a_number_that_jumps_by_two_is_printed(self):
         self.assert_listed(
             numbered("Show 01.mkv", "Show 02.mkv", "Show 03.mkv", "Show 05.mkv", "Show 06.mkv",
@@ -2524,12 +2541,21 @@ class CollapsingTest(ListingSandbox):
             ("outside the video's folder", "SP/Show 1.mkv", "Show 1.ass", True),
             ("part of the name", "Show 1.x.mkv", "Show 1.ass", True),
             ("audio of another file", "Show 1.mkv", "Show 2.mka", True),
+            ("a tag naming a script", "Show 05.mkv", "Show 05.zh-Hans.ass", False),
+            ("after a video extension with a digit", "Show 05.mp4", "Show 05.ass", False),
+            # A half episode such as 05.5 is not a tag on episode 05, so any digit
+            # after the video's name keeps the line, at the price of a tag like es-419.
+            ("a half episode", "Show 05.mkv", "Show 05.5.ass", True),
+            ("a half episode with a tag", "Show 05.mkv", "Show 05.5.sc.ass", True),
+            ("a half episode's audio", "Show 05.mkv", "Show 05.5.mka", True),
+            ("a number after the tag", "Show 05.mkv", "Show 05.sc.2.ass", True),
+            ("a tag holding a digit", "Show 05.mkv", "Show 05.es-419.ass", True),
         ):
             with self.subTest(case):
                 extension = Path(other).suffix
                 self.assert_listed(
                     [*numbered(video), {"source": other, "season": 1, "episode": 1}],
-                    f"S01E01.mkv  <-  {video}",
+                    f"S01E01{Path(video).suffix}  <-  {video}",
                     *([f"S01E01{extension}  <-  {other}"] if printed else []))
 
     def test_a_subtitle_of_other_episodes_than_the_video_is_printed(self):
