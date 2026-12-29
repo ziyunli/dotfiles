@@ -932,7 +932,9 @@ class ApplyTest(ApplySandbox):
 
     def test_a_batch_id_already_taken_gets_a_number(self):
         now = datetime.now()
-        taken = [f"{now + timedelta(seconds=later):%Y%m%d-%H%M%S}" for later in range(60)]
+        # From the second before, because the clock behind a batch id can lag this one
+        # by a few milliseconds and still give that second.
+        taken = [f"{now + timedelta(seconds=later):%Y%m%d-%H%M%S}" for later in range(-1, 60)]
         for batch_id in taken:
             self.write_record(batch_id)
         batch = self.apply()
