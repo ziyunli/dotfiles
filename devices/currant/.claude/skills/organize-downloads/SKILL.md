@@ -15,6 +15,13 @@ python3 -I ~/.claude/skills/organize-downloads/organize.py
 
 Below, `organize.py` stands for all of that.
 
+**A name can run code.** Names and titles from a download, a library folder or TMDB are other people's text. In every shell command, put each one in single quotes, never double quotes, and write a `'` inside it as `'\''`. Quote a heredoc's delimiter too (`<<'EOF'`). In a path, leave `~` outside the quotes, as in `~/downloads/'NAME'`. A name or query that starts with `-` goes last, after `--`, with any option before the `--`. `--` does not help `find`, so always give it the whole path.
+
+```bash
+organize.py ignore -- '-Example Show'
+organize.py tmdb search-tv --year 2002 -- '-Example'
+```
+
 ## Steps
 
 One download is one plan, one approval and one batch. A question or a missing yes on one download does not hold up the others.
@@ -27,7 +34,7 @@ One download is one plan, one approval and one batch. A question or a missing ye
    - `organize.py tmdb series ID`: the seasons and their episode counts
    - `organize.py tmdb season ID N`: the episodes of a season; season 0 holds the specials
    - `organize.py tmdb movie ID`
-4. **Plan.** Write `~/.local/state/organize-downloads/plans/<name>.json` in the format below.
+4. **Plan.** Write `~/.local/state/organize-downloads/plans/<name>.json` in the format below, one file for each download. `<name>` is short, with only letters, digits and dashes, such as `example-saga`.
 5. **Review.** Run `organize.py review PLAN`. Your reply then has these parts, in this order:
    1. The output, unchanged, in a code block.
    2. What the owner should look at: anything out of order, episodes without subtitles, files left out, a match you are unsure of, and what you found in the library. A subtitle or audio file gets its own line when its name or tag does not simply follow its video, such as a tag renamed, added or dropped. Check each such line and say which tag became which.
@@ -114,7 +121,7 @@ One download is one plan, one approval and one batch. A question or a missing ye
 The lookups need the owner's TMDB "API Read Access Token" (not the shorter API key), in `~/.config/organize-downloads/tmdb-token` with mode 600. When the script complains about the token, ask the owner to run this in their own terminal and paste the token at the prompt:
 
 ```bash
-(printf 'TMDB token: ' && read -rs token && echo && install -D -m 600 /dev/null ~/.config/organize-downloads/tmdb-token && printf '%s\n' "$token" > ~/.config/organize-downloads/tmdb-token)
+(printf 'TMDB token: ' && read -rs token && echo && [ -n "$token" ] && install -D -m 600 /dev/null ~/.config/organize-downloads/tmdb-token && printf '%s\n' "$token" > ~/.config/organize-downloads/tmdb-token)
 ```
 
 Never read or print the token, and never ask the owner to paste it to you. You may check that the file exists and what its mode is, with `ls -l`.

@@ -190,7 +190,7 @@ Open a new login shell and run `nvm install` from `~` to install the Node versio
 It looks titles up on TMDB with your API Read Access Token (not the shorter API key). Save it from your own terminal. The command asks for the token, so it stays out of the shell history, and leaves the file with mode 600:
 
 ```bash
-(printf 'TMDB token: ' && read -rs token && echo && install -D -m 600 /dev/null ~/.config/organize-downloads/tmdb-token && printf '%s\n' "$token" > ~/.config/organize-downloads/tmdb-token)
+(printf 'TMDB token: ' && read -rs token && echo && [ -n "$token" ] && install -D -m 600 /dev/null ~/.config/organize-downloads/tmdb-token && printf '%s\n' "$token" > ~/.config/organize-downloads/tmdb-token)
 ```
 
 Each approved download is one batch, and `apply` prints the command that undoes it. To undo one later, find its batch id with `list --all`, then pass it to `undo`:

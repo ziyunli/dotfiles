@@ -2393,6 +2393,19 @@ class TmdbCommandTest(TmdbSandbox):
             self.output_of("tmdb", *argv)
         self.assertFalse(self.config.state.exists())
 
+    def test_the_skills_form_for_a_name_that_starts_with_a_dash(self):
+        ignoring, searching = map(shlex.split, re.findall(
+            r"^organize\.py (.* -- '.*')$", SKILL.read_text(encoding="utf-8"), re.MULTILINE))
+        name, query = ignoring[-1], searching[-1]
+        self.assertEqual((name[0], query[0]), ("-", "-"))
+        self.add_download(name, {name: b"data"})
+        self.assertEqual(self.output_of(*ignoring), [f"ignored: {name}"])
+        self.assertIn(f"ignored      {name}", self.output_of("list", "--all"))
+        self.output_of(*searching)
+        route, parameters, _ = self.asked[-1]
+        self.assertEqual((route, parameters["query"], parameters["first_air_date_year"]),
+                         ("/3/search/tv", query, searching[searching.index("--year") + 1]))
+
 
 class ListingSandbox(ApplySandbox):
     """Renders reviews with no problems to report."""
