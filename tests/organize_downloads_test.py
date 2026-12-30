@@ -33,6 +33,7 @@ os.environ["no_proxy"] = "127.0.0.1"
 
 SCRIPT = (Path(__file__).resolve().parent.parent
           / "devices/currant/.claude/skills/organize-downloads/organize.py")
+SKILL = SCRIPT.with_name("SKILL.md")
 _spec = importlib.util.spec_from_file_location("organize", SCRIPT)
 organize = importlib.util.module_from_spec(_spec)
 # dataclasses looks the module up by name while it builds the classes.
@@ -378,6 +379,15 @@ class PlanFileTest(Sandbox):
             "[Group] Example Saga [02-03].mkv", 1, 2, 3, ""))
         self.assertEqual(plan.skipped, (organize.Skip("menus", ("menu/",)),))
         self.assertEqual(plan.questions, ("Special or film?",))
+
+    def test_the_plan_in_the_skill_is_accepted(self):
+        [example] = re.findall(r"^```json\n(.*?)^```$", SKILL.read_text(encoding="utf-8"),
+                               re.MULTILINE | re.DOTALL)
+        path = self.home / "plan.json"
+        path.write_text(example, encoding="utf-8")
+        # One series and one film, so that both shapes of a file are shown.
+        self.assertEqual([title.kind for title in organize.load_plan(path).titles],
+                         ["anime", "movies"])
 
     def test_invalid_plans_are_refused(self):
         def episode(**changes):
@@ -1761,6 +1771,16 @@ class UsageTest(Sandbox):
     def test_help_describes_every_command(self):
         self.assert_help_describes(self.COMMANDS)
         self.assert_help_describes(self.LOOKUPS, "tmdb")
+
+    def test_skill_only_mentions_real_commands(self):
+        skill = SKILL.read_text(encoding="utf-8")
+        self.assertRegex(skill, r"\A---\nname: organize-downloads\n")
+        # The word after the script's name, and the next one too for a lookup.
+        commands = set(re.findall(r"organize\.py (tmdb [a-z-]+|[a-z-]+)", skill))
+        self.assertTrue(commands, "SKILL.md names no command")
+        for command in sorted(commands):
+            with self.subTest(command):
+                self.assertEqual(self.exit_of(*command.split(), "--help")[0], 0)
 
     def test_usage_errors_exit_with_2(self):
         for argv in ((), ("nonsense",), ("review",), ("apply",), ("apply", "plan.json"), ("undo",), ("tmdb",),
