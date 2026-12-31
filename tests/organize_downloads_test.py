@@ -90,7 +90,7 @@ FILM_FOLDER = "movies/Example Saga Afterglow (2006) [tmdbid-22222]"
 # Where applying PLAN puts its five files, in plan order, and the folders it makes.
 SAGA_LINKS = (
     f"{SAGA_FOLDER}/Season 01/S01E01.mkv",
-    f"{SAGA_FOLDER}/Season 01/S01E01.sc.ass",
+    f"{SAGA_FOLDER}/Season 01/S01E01.zh-Hans.ass",
     f"{SAGA_FOLDER}/Season 01/S01E02-E03.mkv",
     f"{SAGA_FOLDER}/Season 00/S00E04.mkv",
     f"{FILM_FOLDER}/Example Saga Afterglow (2006) [tmdbid-22222].mkv")
@@ -184,6 +184,8 @@ anime/Example Saga (2002) [tmdbid-11111]/Season 01/    12 episodes, 24 subtitles
   S01E01.mkv  <-  [Group] Example Saga [01].mkv
   ...
   S01E12.mkv  <-  [Group] Example Saga [12].mkv
+  .zh-Hans.ass  <-  .sc.ass    12 files
+  .zh-Hant.ass  <-  .tc.ass    12 files
 
 movies/Example Saga Afterglow (2006) [tmdbid-22222]/    1 film
   Example Saga Afterglow (2006) [tmdbid-22222].mkv  <-  Afterglow.mkv
@@ -195,6 +197,12 @@ Other files not added: 5
 Review code: {code}
 """
 UNCONFIRMED = "allow_untracked is set, so this download is not confirmed finished"
+
+
+def retagged(simplified, traditional) -> list[str]:
+    """What a listing says of this many of the long download's subtitles left out."""
+    return [f".zh-Hans.ass  <-  .sc.ass    {simplified} files",
+            f".zh-Hant.ass  <-  .tc.ass    {traditional} files"]
 
 
 def numbered(*sources) -> list[dict]:
@@ -306,7 +314,7 @@ class NamingTest(Sandbox):
         film = "Example Saga Afterglow (2006) [tmdbid-22222]"
         links = organize.plan_links(organize.load_plan(self.write_plan()), self.config)
         self.assertEqual(self.names(links), [
-            f"{saga}/Season 01/S01E01.mkv", f"{saga}/Season 01/S01E01.sc.ass",
+            f"{saga}/Season 01/S01E01.mkv", f"{saga}/Season 01/S01E01.zh-Hans.ass",
             f"{saga}/Season 01/S01E02-E03.mkv", f"{saga}/Season 00/S00E04.mkv",
             f"movies/{film}/{film}.mkv"])
 
@@ -314,13 +322,35 @@ class NamingTest(Sandbox):
         links = self.links(**only(SERIES, files=[
             {"source": "A.SC.ASS", "season": 1, "episode": 99, "episode_end": 100, "suffix": ".SC"}]))
         self.assertEqual(self.names(links), [
-            "anime/Example Saga (2002) [tmdbid-11111]/Season 01/S01E99-E100.SC.ass"])
+            "anime/Example Saga (2002) [tmdbid-11111]/Season 01/S01E99-E100.zh-Hans.ass"])
 
     def test_film_subtitles_take_the_film_name(self):
         film = "movies/Example Saga Afterglow (2006) [tmdbid-22222]/Example Saga Afterglow (2006) [tmdbid-22222]"
         links = self.links(**only(FILM, files=[
             {"source": "Afterglow.mkv"}, {"source": "Afterglow.tc.ass", "suffix": ".tc"}]))
-        self.assertEqual(self.names(links), [f"{film}.mkv", f"{film}.tc.ass"])
+        self.assertEqual(self.names(links), [f"{film}.mkv", f"{film}.zh-Hant.ass"])
+
+    def test_chinese_subtitle_tags_are_written_as_jellyfin_knows_them(self):
+        for source, suffix, ending in (
+            ("a.ass", ".sc", ".zh-Hans.ass"),
+            ("a.ass", ".chs", ".zh-Hans.ass"),
+            ("a.ass", ".tc", ".zh-Hant.ass"),
+            ("a.ass", ".cht", ".zh-Hant.ass"),
+            ("a.ass", ".CHS", ".zh-Hans.ass"),
+            ("a.ass", ".Tc", ".zh-Hant.ass"),
+            ("a.ass", ".sc.forced", ".zh-Hans.forced.ass"),
+            ("a.ass", ".default.cht", ".default.zh-Hant.ass"),
+            ("a.mka", ".chs", ".zh-Hans.mka"),
+            # Only a whole part between dots is one of these tags.
+            ("a.ass", ".chs-jpn", ".chs-jpn.ass"),
+            ("a.ass", ".scc", ".scc.ass"),
+            ("a.ass", ".EN.forced", ".EN.forced.ass"),
+            ("a.ass", "", ".ass"),
+        ):
+            with self.subTest(source=source, suffix=suffix):
+                links = self.links(**only(SERIES, files=[
+                    {"source": source, "season": 1, "episode": 1, "suffix": suffix}]))
+                self.assertEqual(self.names(links), [f"{SAGA_FOLDER}/Season 01/S01E01{ending}"])
 
     def test_existing_folder_with_same_tmdb_id_is_reused(self):
         (self.config.libraries["movies"] / "Afterglow Old Name (2006) [tmdbid-22222]").mkdir()
@@ -697,7 +727,7 @@ class CheckLibraryTest(CheckSandbox):
     def test_a_symlink_at_the_destination_is_refused(self):
         folder = self.home / "watch" / SAGA_FOLDER / "Season 01"
         folder.mkdir(parents=True)
-        (folder / "S01E01.sc.ass").symlink_to(self.saga / "[Group] Example Saga [01].sc.ass")
+        (folder / "S01E01.zh-Hans.ass").symlink_to(self.saga / "[Group] Example Saga [01].sc.ass")
         self.assert_problem("already exists")
 
     def test_a_destination_already_linked_to_the_source_counts_as_done(self):
@@ -779,6 +809,13 @@ class CheckLibraryTest(CheckSandbox):
         self.assert_files_refused("twice", SERIES, [
             {"source": "a.ass", "season": 1, "episode": 1, "suffix": ".sc"},
             {"source": "b.ass", "season": 1, "episode": 1, "suffix": ".sc"}])
+
+    def test_two_tags_that_get_one_library_name_are_refused(self):
+        for tags in ((".sc", ".chs"), (".tc", ".cht")):
+            with self.subTest(tags):
+                self.assert_files_refused("twice", SERIES, [
+                    {"source": f"a{tag}.ass", "season": 1, "episode": 1, "suffix": tag}
+                    for tag in tags])
 
     def test_a_series_already_in_the_other_series_library_is_refused(self):
         for kind, other in (("anime", "shows"), ("shows", "anime")):
@@ -2543,7 +2580,8 @@ class CollapsingTest(ListingSandbox):
             files,
             f"S01E01.mkv  <-  {long_name(1)}.mkv", "...", f"S01E05.mkv  <-  {long_name(5)}.mkv",
             f"S01E06.mkv  <-  {long_name(7)}.mkv", f"S01E07.mkv  <-  {long_name(6)}.mkv",
-            f"S01E08.mkv  <-  {long_name(8)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv")
+            f"S01E08.mkv  <-  {long_name(8)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv",
+            *retagged(12, 12))
 
     def test_mismatched_subtitle_is_printed(self):
         files = long_files()
@@ -2551,8 +2589,10 @@ class CollapsingTest(ListingSandbox):
         self.assert_listed(
             files,
             f"S01E01.mkv  <-  {long_name(1)}.mkv", f"S01E02.mkv  <-  {long_name(2)}.mkv",
-            f"S01E03.mkv  <-  {long_name(3)}.mkv", f"S01E03.sc.ass  <-  {long_name(4)}.sc.ass",
-            f"S01E04.mkv  <-  {long_name(4)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv")
+            f"S01E03.mkv  <-  {long_name(3)}.mkv",
+            f"S01E03.zh-Hans.ass  <-  {long_name(4)}.sc.ass",
+            f"S01E04.mkv  <-  {long_name(4)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv",
+            *retagged(11, 12))
 
     def test_no_run_passes_over_a_video_with_a_line_below_it(self):
         files = long_files()
@@ -2560,8 +2600,10 @@ class CollapsingTest(ListingSandbox):
         self.assert_listed(
             files,
             f"S01E01.mkv  <-  {long_name(1)}.mkv", "...", f"S01E05.mkv  <-  {long_name(5)}.mkv",
-            f"S01E06.mkv  <-  {long_name(6)}.mkv", f"S01E06.sc.ass  <-  {long_name(7)}.sc.ass",
-            f"S01E07.mkv  <-  {long_name(7)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv")
+            f"S01E06.mkv  <-  {long_name(6)}.mkv",
+            f"S01E06.zh-Hans.ass  <-  {long_name(7)}.sc.ass",
+            f"S01E07.mkv  <-  {long_name(7)}.mkv", "...", f"S01E12.mkv  <-  {long_name(12)}.mkv",
+            *retagged(11, 12))
 
     def test_a_subtitle_or_audio_line_is_left_out_only_if_named_after_its_video(self):
         for case, video, other, suffix, printed in (
@@ -2570,7 +2612,7 @@ class CollapsingTest(ListingSandbox):
             ("a tag in another case", "Show 1.mkv", "Show 1.SC.ass", ".sc", False),
             ("in the same folder", "SP/Show 1.mkv", "SP/Show 1.ass", "", False),
             ("audio", "Show 1.mkv", "Show 1.mka", "", False),
-            # A tag the library file does not get as it is can hide a mix up.
+            # A tag the plan does not keep as it is can hide a mix up.
             ("a dropped tag", "Show 1.mkv", "Show 1.sc.ass", "", True),
             ("an added tag", "Show 1.mkv", "Show 1.ass", ".sc", True),
             ("a renamed tag", "Show 1.mkv", "Show 1.chs.ass", ".sc", True),
@@ -2594,11 +2636,17 @@ class CollapsingTest(ListingSandbox):
         ):
             with self.subTest(case):
                 extension = Path(other).suffix
+                tag = suffix.replace(".sc", ".zh-Hans")  # as the library writes it
+                if printed:
+                    after_video = [f"S01E01{tag}{extension}  <-  {other}"]
+                elif tag != suffix:
+                    after_video = [f"{tag}{extension}  <-  {other.removeprefix('Show 1')}    1 file"]
+                else:
+                    after_video = []
                 self.assert_listed(
                     [*numbered(video),
                      {"source": other, "season": 1, "episode": 1, "suffix": suffix}],
-                    f"S01E01{Path(video).suffix}  <-  {video}",
-                    *([f"S01E01{suffix}{extension}  <-  {other}"] if printed else []))
+                    f"S01E01{Path(video).suffix}  <-  {video}", *after_video)
 
     def test_swapped_subtitle_languages_are_printed(self):
         files = long_files(range(1, 5))
@@ -2607,9 +2655,10 @@ class CollapsingTest(ListingSandbox):
         self.assert_listed(
             files,
             f"S01E01.mkv  <-  {long_name(1)}.mkv", f"S01E02.mkv  <-  {long_name(2)}.mkv",
-            f"S01E02.sc.ass  <-  {long_name(2)}.tc.ass",
-            f"S01E02.tc.ass  <-  {long_name(2)}.sc.ass",
-            f"S01E03.mkv  <-  {long_name(3)}.mkv", f"S01E04.mkv  <-  {long_name(4)}.mkv")
+            f"S01E02.zh-Hans.ass  <-  {long_name(2)}.tc.ass",
+            f"S01E02.zh-Hant.ass  <-  {long_name(2)}.sc.ass",
+            f"S01E03.mkv  <-  {long_name(3)}.mkv", f"S01E04.mkv  <-  {long_name(4)}.mkv",
+            *retagged(3, 3))
 
     def test_another_videos_subtitle_is_printed(self):
         self.assert_listed(
@@ -2648,6 +2697,55 @@ class CollapsingTest(ListingSandbox):
         files = [{"source": source, "season": 1, "episode": 1}
                  for source in ("Show.mkv", "Show.nfo")]
         self.assert_listed(files, "S01E01.mkv  <-  Show.mkv", "S01E01.nfo  <-  Show.nfo")
+
+    def test_tags_written_differently_are_summed_up_under_the_files(self):
+        self.assert_listed(
+            long_files(range(1, 4)),
+            f"S01E01.mkv  <-  {long_name(1)}.mkv", "...", f"S01E03.mkv  <-  {long_name(3)}.mkv",
+            ".zh-Hans.ass  <-  .sc.ass    3 files", ".zh-Hant.ass  <-  .tc.ass    3 files")
+
+    def test_there_is_a_line_for_each_pair_of_endings_in_order(self):
+        files = [
+            *numbered("Show 1.mkv", "Show 2.mkv"),
+            {"source": "Show 1.tc.ass", "season": 1, "episode": 1, "suffix": ".tc"},
+            {"source": "Show 1.chs.mka", "season": 1, "episode": 1, "suffix": ".chs"},
+            {"source": "Show 2.SC.ASS", "season": 1, "episode": 2, "suffix": ".sc"},
+            {"source": "Show 2.sc.forced.ass", "season": 1, "episode": 2, "suffix": ".sc.forced"}]
+        self.assert_listed(
+            files,
+            "S01E01.mkv  <-  Show 1.mkv", "S01E02.mkv  <-  Show 2.mkv",
+            ".zh-Hans.ass  <-  .SC.ASS    1 file",
+            ".zh-Hans.forced.ass  <-  .sc.forced.ass    1 file",
+            ".zh-Hans.mka  <-  .chs.mka    1 file",
+            ".zh-Hant.ass  <-  .tc.ass    1 file")
+
+    def test_a_tag_the_plan_renames_keeps_its_line_and_is_not_summed_up(self):
+        self.assert_listed(
+            [*numbered("Show 1.mkv"),
+             {"source": "Show 1.chs.ass", "season": 1, "episode": 1, "suffix": ".sc"},
+             {"source": "Show 1.tc.ass", "season": 1, "episode": 1, "suffix": ".tc"}],
+            "S01E01.mkv  <-  Show 1.mkv", "S01E01.zh-Hans.ass  <-  Show 1.chs.ass",
+            ".zh-Hant.ass  <-  .tc.ass    1 file")
+
+    def test_a_file_that_keeps_its_ending_is_not_summed_up(self):
+        # A difference in case alone is no change of tag.
+        for case, suffix, ending in (("an English season", ".en", ".en.srt"),
+                                     ("a tag in another case", ".en", ".EN.srt"),
+                                     ("an extension in another case", "", ".SRT")):
+            with self.subTest(case):
+                files = [file for number in (1, 2, 3) for file in (
+                    {"source": f"Show {number}.mkv", "season": 1, "episode": number},
+                    {"source": f"Show {number}{ending}", "season": 1, "episode": number,
+                     "suffix": suffix})]
+                self.assert_listed(
+                    files, "S01E01.mkv  <-  Show 1.mkv", "...", "S01E03.mkv  <-  Show 3.mkv")
+
+    def test_a_full_review_gives_every_file_its_line_and_sums_up_nothing(self):
+        self.assertEqual(self.lines(long_files(range(1, 4)), full=True), [
+            line for number in (1, 2, 3) for line in (
+                f"S01E0{number}.mkv  <-  {long_name(number)}.mkv",
+                f"S01E0{number}.zh-Hans.ass  <-  {long_name(number)}.sc.ass",
+                f"S01E0{number}.zh-Hant.ass  <-  {long_name(number)}.tc.ass")])
 
 
 class ReviewLayoutTest(ListingSandbox):
@@ -2739,6 +2837,27 @@ class ReviewLayoutTest(ListingSandbox):
             "",
             f"Review code: {self.code(**overrides)}"]))
 
+    def test_each_section_sums_up_its_own_tags(self):
+        self.add_download("tagged", {name: b"data" for name in (
+            "f.mkv", "f.cht.ass", "s.mkv", "s.chs.ass")})
+        overrides = {"download": "tagged", "skipped": [], "titles": [
+            {**FILM, "files": [{"source": "f.mkv"}, {"source": "f.cht.ass", "suffix": ".cht"}]},
+            {**SERIES, "files": [
+                {"source": "s.mkv", "season": 1, "episode": 1},
+                {"source": "s.chs.ass", "season": 1, "episode": 1, "suffix": ".chs"}]}]}
+        self.assertEqual(self.review(**overrides), "\n".join([
+            "tagged  ->  2 titles",
+            "",
+            f"{FILM_FOLDER}/    1 film, 1 subtitle",
+            "  Example Saga Afterglow (2006) [tmdbid-22222].mkv  <-  f.mkv",
+            "  .zh-Hant.ass  <-  .cht.ass    1 file",
+            "",
+            f"{SAGA_FOLDER}/Season 01/    1 episode, 1 subtitle",
+            "  S01E01.mkv  <-  s.mkv",
+            "  .zh-Hans.ass  <-  .chs.ass    1 file",
+            "",
+            f"Review code: {self.code(**overrides)}"]))
+
 
 class ReviewCommandTest(TmdbSandbox):
     def review_arguments(self, *flags, **overrides) -> tuple[str, ...]:
@@ -2781,7 +2900,7 @@ class ReviewCommandTest(TmdbSandbox):
             "",
             f"{SAGA_FOLDER}/Season 01/    3 episodes, 1 subtitle",
             "  S01E01.mkv  <-  [Group] Example Saga [01].mkv",
-            "  S01E01.sc.ass  <-  [Group] Example Saga [01].sc.ass",
+            "  S01E01.zh-Hans.ass  <-  [Group] Example Saga [01].sc.ass",
             "  S01E02-E03.mkv  <-  [Group] Example Saga [02-03].mkv",
             "",
             f"{FILM_FOLDER}/    1 film",

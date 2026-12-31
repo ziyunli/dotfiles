@@ -36,6 +36,9 @@ SUBTITLE_EXTENSIONS = frozenset(".ass .ssa .srt .vtt .sub .idx .sup".split())
 AUDIO_EXTENSIONS = frozenset((".mka",))  # external audio tracks
 # Everything a plan must either link or skip: video, subtitles and external audio.
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS | AUDIO_EXTENSIONS
+# The Chinese subtitle tags of release groups, and what each is in the library. Jellyfin
+# reads sc as Sardinian, and does not know tc or chs.
+LIBRARY_TAGS = {"sc": "zh-Hans", "chs": "zh-Hans", "tc": "zh-Hant", "cht": "zh-Hant"}
 # The reason for skipping whose sources a review names, one by one.
 NOT_ON_TMDB = "not on TMDB"
 BATCH_STATUSES = ("applying", "applied", "undone")
@@ -315,9 +318,15 @@ def _title_folder(library: Path, title: Title) -> str:
             or f"{clean_title(title.title)} ({title.year}) [tmdbid-{title.tmdb_id}]")
 
 
+def _library_ending(file: MediaFile) -> str:
+    """The language tag and extension that end a file's library name."""
+    tag = ".".join(LIBRARY_TAGS.get(part.lower(), part) for part in file.suffix.split("."))
+    return tag + Path(file.source).suffix.lower()
+
+
 def _library_path(folder: str, file: MediaFile) -> Path:
     """Where a file goes within its library, given the folder of its title."""
-    ending = file.suffix + Path(file.source).suffix.lower()
+    ending = _library_ending(file)
     if file.season is None:
         return Path(folder, folder + ending)
     name = f"S{file.season:02d}E{file.episode:02d}"
@@ -810,13 +819,31 @@ def _named_after(link: Link, videos: list[Link]) -> bool:
         return False
     video, source = videos[0].file.source, link.file.source
     name = video.removesuffix(Path(video).suffix)
-    # The line goes only if the video's name is followed by just what the library file
-    # gets. A renamed, added or dropped tag could hide swapped languages or another
-    # video's subtitle. A digit may belong to another episode, as in the half episode
-    # 05.5 beside 05, so a tag holding one is always shown.
+    # The line goes only if the video's name is followed by just the planned suffix and
+    # the extension. A renamed, added or dropped tag could hide swapped languages or
+    # another video's subtitle. A digit may belong to another episode, as in the half
+    # episode 05.5 beside 05, so a tag holding one is always shown.
     return (source.startswith(name)
             and source.removeprefix(name).lower() == (link.file.suffix + Path(source).suffix).lower()
             and not re.search(r"\d", link.file.suffix))
+
+
+def _retagged_lines(unlisted: list[Link]) -> list[str]:
+    """How the library writes the tags of files that have no line of their own.
+
+    There is one line for each pair of endings that differ, the library's and the
+    source's, with the number of files.
+    """
+    pairs = Counter()
+    for link in unlisted:
+        source, ending = link.file.source, _library_ending(link.file)
+        # Such a source ends in its planned suffix and extension, in whatever case.
+        written = source[-len(link.file.suffix + Path(source).suffix):]
+        # A difference in case alone is no change of tag.
+        if ending.lower() != written.lower():
+            pairs[ending, written] += 1
+    return [f"  {ending}  <-  {written}    {_counted(number, 'file')}"
+            for (ending, written), number in sorted(pairs.items())]
 
 
 def _file_lines(links: list[Link], full: bool) -> list[str]:
@@ -824,7 +851,8 @@ def _file_lines(links: list[Link], full: bool) -> list[str]:
 
     Unless full, a subtitle or audio file named after its video and its planned
     suffix has no line of its own, and three or more videos that follow one another
-    are cut to the first and the last.
+    are cut to the first and the last. The last lines say which tags the library
+    writes differently among the files that have no line.
     """
     episodes = {}  # the links for the same episodes, videos first
     for link in sorted(links, key=lambda link: (
@@ -832,10 +860,12 @@ def _file_lines(links: list[Link], full: bool) -> list[str]:
             link.source.suffix.lower() not in VIDEO_EXTENSIONS)):
         episodes.setdefault(_episodes(link.file), []).append(link)
     runs = []
+    unlisted = []  # the files that get no line of their own
     open_run = False  # whether the last run can take another video
     for group in episodes.values():
         videos = [link for link in group if link.source.suffix.lower() in VIDEO_EXTENSIONS]
         shown = [link for link in group if full or not _named_after(link, videos)]
+        unlisted += [link for link in group if link not in shown]
         # A video with a line below it is in no run, so that none passes over it.
         alone = not full and len(videos) == len(shown) == 1
         if open_run and alone and _continues_run(runs[-1], shown[0]):
@@ -847,7 +877,7 @@ def _file_lines(links: list[Link], full: bool) -> list[str]:
     for run in runs:
         run_lines = [f"  {link.destination.name}  <-  {link.file.source}" for link in run]
         lines += [run_lines[0], "  ...", run_lines[-1]] if len(run) > 2 else run_lines
-    return lines
+    return lines + _retagged_lines(unlisted)
 
 
 def _sections(plan: Plan, links: list[Link], config: Config, full: bool) -> list[list[str]]:
