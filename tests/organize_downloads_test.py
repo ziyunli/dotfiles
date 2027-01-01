@@ -1791,6 +1791,24 @@ class ApplyCommandTest(CommandSandbox):
         self.assertIn("undo batch 20261227-093000 first", line)
         self.assertEqual(line.count("20261227-093000"), 1, line)
 
+    def test_a_failed_apply_holds_the_lock_while_it_looks_for_what_was_left(self):
+        self.write_record("20261227-093000", download=PLAN["download"], status="applying")
+        held = []
+
+        def note(opened):
+            if os.path.basename(str(opened)) == "20261227-093000.json":
+                held.append(self.lock_is_taken())
+
+        self.before_each("open", note)
+        # The code is wrong, so apply stops before it reads any record itself.
+        self.error_of("apply", str(self.write_plan()), "00000000")
+        self.assertEqual(held, [True])
+
+    def test_a_record_that_cannot_be_used_does_not_replace_why_an_apply_failed(self):
+        self.write_record("20261227-093000", status="done")
+        line = self.error_of("apply", str(self.write_plan()), "00000000")
+        self.assertIn("changed since it was reviewed", line)
+
     def test_a_failed_apply_mentions_no_other_downloads_batch(self):
         self.write_record("20261227-093000", download="Other", status="applying")
         line = self.error_of("apply", str(self.write_plan()), "00000000")

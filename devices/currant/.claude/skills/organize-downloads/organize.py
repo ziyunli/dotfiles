@@ -1329,7 +1329,11 @@ def _run_apply(args: argparse.Namespace, config: Config) -> None:
     try:
         batch = apply_plan(plan, config, args.code)
     except (OrganizeError, OSError) as error:
-        left = _interrupted_batch(plan.download, config)
+        left = None
+        # If the records cannot be looked through, the apply's own error is the one to
+        # give. The lock keeps an apply still going from being taken for an interrupted one.
+        with contextlib.suppress(OrganizeError, OSError), _locked(config):
+            left = _interrupted_batch(plan.download, config)
         if left is None or _interrupted_problem(plan.download, left) in str(error):
             raise
         raise OrganizeError(f"{_describe(error)}; batch {left} was interrupted, "
