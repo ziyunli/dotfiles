@@ -370,8 +370,11 @@ def read_torrents(socket_path: Path) -> list[Torrent]:
             reply = b"".join(iter(lambda: connection.recv(65536), b""))
     except OSError as error:
         raise OrganizeError(f"cannot reach rtorrent at {socket_path}: {error}") from error
+    # A name can hold bytes that are not UTF-8. Replacing them keeps that torrent's
+    # path from matching anything, and the others can still be read.
+    body = reply.partition(b"\r\n\r\n")[2].decode("utf-8", errors="replace")
     try:
-        (rows,), _ = xmlrpc.client.loads(reply.partition(b"\r\n\r\n")[2])
+        (rows,), _ = xmlrpc.client.loads(body)
         torrents = []
         for complete, multi_file, directory, name in rows:
             # Checked, because anything else, the text "0" included, could read as complete.

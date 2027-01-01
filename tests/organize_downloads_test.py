@@ -517,6 +517,12 @@ class RtorrentTest(RtorrentSandbox):
             organize.Torrent(Path("/data/downloads/[Group] 例 Saga [01-03]"), True),
             organize.Torrent(Path("/data/downloads/Example Film.mkv"), False)])
 
+    def test_a_name_that_is_not_utf_8_spoils_only_its_own_path(self):
+        self.reply = RECORDED_REPLY.replace(b"Example Film.mkv", b"Example \xff.mkv")
+        self.assertEqual(self.read(), [
+            organize.Torrent(Path("/data/downloads/[Group] 例 Saga [01-03]"), True),
+            organize.Torrent(Path("/data/downloads/Example \ufffd.mkv"), False)])
+
     def test_asks_for_every_torrent_over_scgi(self):
         self.read()
         length, netstring = self.requests[0].split(b":", 1)
@@ -544,6 +550,7 @@ class RtorrentTest(RtorrentSandbox):
         for case, reply in {
             "nothing": b"",
             "not XML": b"Status: 200 OK\r\n\r\nnot xml",
+            "neither XML nor text": b"Status: 200 OK\r\n\r\n\xff\xfe\xff",
             "not XML-RPC": b"Status: 200 OK\r\n\r\n<html/>",
             "a fault": b"Status: 200 OK\r\n\r\n" + fault,
             "not a list": response(5),
@@ -1591,6 +1598,18 @@ class StatesTest(DownloadSandbox):
             organize.Download("undone.mkv", "ready", None),
             organize.Download("unfinished.mkv", "unfinished", None),
             organize.Download("untracked.mkv", "untracked", None)])
+
+    def test_a_torrent_name_that_is_not_utf_8_leaves_only_its_download_untracked(self):
+        name = "odd\udcff.mkv"  # how Python names a file whose name holds the byte 0xff
+        try:
+            (self.config.downloads / name).write_bytes(b"data")
+        except OSError:
+            self.skipTest("this filesystem only takes names that are UTF-8")
+        self.torrents.append([1, 0, str(self.config.downloads), "odd.mkv"])
+        self.reply = self.torrent_reply().replace(b"odd.mkv", b"odd\xff.mkv")
+        self.assertEqual(self.downloads(), [
+            organize.Download(PLAN["download"], "ready", None),
+            organize.Download(name, "untracked", None)])
 
     def test_ignored_comes_before_organized_which_comes_before_rtorrent(self):
         batch = self.apply_film("film.mkv")
