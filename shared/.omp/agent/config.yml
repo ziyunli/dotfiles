@@ -70,3 +70,5 @@ statusLine:
     - context_pct
   rightSegments:
     - session_name
+dev:
+  autoqaConsent: granted
