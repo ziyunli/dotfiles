@@ -31,13 +31,16 @@ from xml.parsers.expat import ExpatError
 
 LIBRARY_KINDS = ("anime", "shows", "movies")
 SERIES_KINDS = ("anime", "shows")  # both number their titles with TMDB's series IDs
-VIDEO_EXTENSIONS = frozenset(".mkv .mp4 .m4v .avi .mov .ts .m2ts .webm .wmv".split())
-SUBTITLE_EXTENSIONS = frozenset(".ass .ssa .srt .vtt .sub .idx .sup".split())
+# Video and subtitles in the formats that Jellyfin reads.
+VIDEO_EXTENSIONS = frozenset((".mkv .mp4 .m4v .avi .mov .ts .m2ts .webm .wmv .3gp .asf .divx "
+                              ".f4v .flv .iso .m2t .m2v .mk3d .mpe .mpeg .mpg .mts .ogm .ogv "
+                              ".rm .rmvb .vob").split())
+SUBTITLE_EXTENSIONS = frozenset(".ass .ssa .srt .vtt .sub .idx .sup .mks .smi .sami".split())
 AUDIO_EXTENSIONS = frozenset((".mka",))  # external audio tracks
 # Everything a plan must either link or skip: video, subtitles and external audio.
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | SUBTITLE_EXTENSIONS | AUDIO_EXTENSIONS
 # The Chinese subtitle tags of release groups, and what each is in the library. Jellyfin
-# reads sc as Sardinian, and does not know tc or chs.
+# reads sc as Sardinian, and does not know tc, chs or cht.
 LIBRARY_TAGS = {"sc": "zh-Hans", "chs": "zh-Hans", "tc": "zh-Hant", "cht": "zh-Hant"}
 # The reason for skipping whose sources a review names, one by one.
 NOT_ON_TMDB = "not on TMDB"

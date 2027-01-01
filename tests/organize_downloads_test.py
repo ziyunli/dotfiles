@@ -114,6 +114,11 @@ RECORDED_REPLY = (
 ).encode("utf-8")
 
 
+# The video and subtitle formats a download may bring, all of which Jellyfin reads.
+VIDEO_FORMATS = ("mkv mp4 m4v avi mov ts m2ts webm wmv 3gp asf divx f4v flv iso m2t m2v mk3d "
+                 "mpe mpeg mpg mts ogm ogv rm rmvb vob").split()
+SUBTITLE_FORMATS = "ass ssa srt vtt sub idx sup mks smi sami".split()
+
 TOKEN = "test-token"  # invented, and the only token any test uses
 
 # What the stand-in for TMDB holds, which agrees with PLAN.
@@ -696,12 +701,21 @@ class CheckDownloadTest(CheckSandbox):
         self.assert_problem("not a video", titles=[{**SERIES, "files": files}, FILM])
 
     def test_every_video_subtitle_and_audio_file_must_be_accounted_for(self):
-        extensions = "mkv mp4 m4v avi mov ts m2ts webm wmv ass ssa srt vtt sub idx sup mka".split()
+        extensions = [*VIDEO_FORMATS, *SUBTITLE_FORMATS, "mka"]
         for name in [*(f"extra.{extension}" for extension in extensions), "SP/extra.ASS"]:
             with self.subTest(name):
                 (self.saga / name).write_bytes(b"data")
                 self.assertIn(name, self.assert_problem("not in the plan"))
                 (self.saga / name).unlink()
+
+    def test_a_planned_file_of_every_format_is_accepted(self):
+        files = [{"source": f"{number}.{extension}", "season": 1, "episode": number}
+                 for number, extension in enumerate(VIDEO_FORMATS, 1)]
+        files += [{"source": f"1 subtitle.{extension}", "season": 1, "episode": 1}
+                  for extension in [*SUBTITLE_FORMATS, "mka"]]
+        self.add_download("formats", {file["source"]: b"data" for file in files})
+        self.assertEqual(
+            self.check(download="formats", skipped=[], **only(SERIES, files=files)), [])
 
     def test_a_file_both_planned_and_skipped_is_refused(self):
         for skipped in ("SP/特典 01.mkv", "SP/"):
@@ -772,6 +786,15 @@ class CheckLibraryTest(CheckSandbox):
                 path = self.add_library_file(existing)
                 self.assert_problem("already has")
                 path.unlink()
+
+    def test_a_library_video_of_any_format_is_the_episode_or_film(self):
+        for extension in VIDEO_FORMATS:
+            for existing in (f"{SAGA_FOLDER}/Season 01/S01E01 older.{extension}",
+                             f"{FILM_FOLDER}/Afterglow.{extension}"):
+                with self.subTest(existing):
+                    path = self.add_library_file(existing)
+                    self.assert_problem("already has")
+                    path.unlink()
 
     def test_other_library_files_do_not_count_as_the_same_episode(self):
         for existing in (f"{SAGA_FOLDER}/Season 01/S01E10.mkv",
