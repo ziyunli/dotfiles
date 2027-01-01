@@ -349,7 +349,8 @@ def plan_links(plan: Plan, config: Config) -> list[Link]:
         folder = _title_folder(library, title)
         for file in title.files:
             # A single-file download is its own source.
-            is_download = file.source == plan.download and not download.is_dir()
+            # os.path, as in _source_problem.
+            is_download = file.source == plan.download and not os.path.isdir(download)
             source = download if is_download else download / file.source
             links.append(Link(source, library / _library_path(folder, file), title, file))
     return links
@@ -483,7 +484,9 @@ def _source_problem(link: Link, download: Path) -> str | None:
         return f"{name} is not a video, subtitle or audio file"
     if not link.source.resolve().is_relative_to(download):
         return f"{name} leads outside the download"
-    if not link.source.is_file():
+    # os.path, because before Python 3.14 a Path raises on a name that is too long for
+    # the filesystem, which a plan can hold.
+    if not os.path.isfile(link.source):
         return f"missing from the download: {name}"
     if link.source.stat().st_size == 0:
         return f"{name} is empty"
@@ -559,7 +562,8 @@ def check_plan(plan: Plan, config: Config) -> list[str]:
         problems.append(_interrupted_problem(plan.download, interrupted))
     download = config.downloads / plan.download
     # Either of these makes any complaint about the files in the download noise.
-    if not download.exists():
+    # os.path, as in _source_problem.
+    if not os.path.exists(download):
         return [*problems, f"missing from the downloads folder: {plan.download}"]
     resolved = download.resolve()
     if not resolved.is_relative_to(config.downloads.resolve()):
@@ -944,7 +948,9 @@ def render_review(plan: Plan, config: Config, problems: list[str], full: bool) -
     download = config.downloads / plan.download
     links = []
     # Without the download or a library there is nothing to make a listing from.
-    if download.exists() and all(config.libraries[title.kind].is_dir() for title in plan.titles):
+    # os.path, as in _source_problem.
+    if os.path.exists(download) and all(config.libraries[title.kind].is_dir()
+                                        for title in plan.titles):
         links = plan_links(plan, config)
         blocks += _sections(plan, links, config, full)
         blocks.append(_left_out_lines(plan, download, full))

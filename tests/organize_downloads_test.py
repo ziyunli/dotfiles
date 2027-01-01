@@ -3080,6 +3080,14 @@ class ReviewCommandTest(TmdbSandbox):
             lines = self.refused(**only(SERIES, title="长" * 90))
             self.assertIn("  S00E04.mkv  <-  SP/特典 01.mkv", lines)
 
+    def test_a_download_name_too_long_for_the_filesystem_is_missing(self):
+        name = "a" * 300
+        plan = {"download": name, "skipped": [], **only(FILM, files=[{"source": name}])}
+        self.assertIn(f"- missing from the downloads folder: {name}", self.refused(**plan))
+        # apply works out the links before it checks the plan.
+        self.assertIn("changed since",
+                      self.error_of("apply", str(self.write_plan(**plan)), "00000000"))
+
     def test_numbers_too_long_to_read_do_not_continue_a_run(self):
         # No file can have such a name, so only a broken plan does. int() reads no more
         # than 4300 digits.
