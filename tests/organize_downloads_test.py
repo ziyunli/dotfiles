@@ -2536,6 +2536,14 @@ class TmdbCommandTest(TmdbSandbox):
         self.replies["/3/search/tv"] = {"results": []}
         self.assertEqual(self.output_of("tmdb", "search-tv", "Nothing"), ["no results"])
 
+    def test_a_query_that_is_not_utf_8_is_refused_before_any_request(self):
+        # \udcff is how Python passes on the byte 0xff of a command line.
+        for lookup in ("search-tv", "search-movie"):
+            with self.subTest(lookup):
+                self.assertEqual(self.error_of("tmdb", lookup, "Saga \udcff"),
+                                 "error: the search query is not UTF-8: Saga \\udcff\n")
+        self.assertEqual(self.asked, [])
+
     def test_series_prints_each_season_with_its_episode_count(self):
         self.assertEqual(self.output_of("tmdb", "series", "11111"),
                          ["season 0  episodes: 4", "season 1  episodes: 3"])

@@ -681,6 +681,11 @@ class Tmdb:
 
     def search(self, kind: str, query: str, year: int | None) -> list[dict]:
         """The series ("tv") or films ("movie") that match a name."""
+        # A command line can hold other bytes, which cannot be put in a request.
+        try:
+            query.encode("utf-8")
+        except UnicodeEncodeError:
+            raise OrganizeError(f"the search query is not UTF-8: {query}") from None
         parameters = {"query": query}
         if year is not None:
             parameters[TMDB_YEAR_PARAMETERS[kind]] = year
