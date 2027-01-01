@@ -111,6 +111,7 @@ def test_titles_drop_characters_jellyfin_rejects(self):
         "Example/strange Saga": "Example strange Saga",
         'A <b> "c" \\ d | e? f*': "A b c d e f",
         "  Example   Saga ": "Example Saga",
+        ".Example Saga": "Example Saga",
     }.items():
         self.assertEqual(organize.clean_title(raw), clean)
 
@@ -119,7 +120,7 @@ def test_destinations(self):
     film = "Example Saga Afterglow (2006) [tmdbid-22222]"
     links = organize.plan_links(organize.load_plan(self.write_plan()), self.config)
     self.assertEqual(self.names(links), [
-        f"{saga}/Season 01/S01E01.mkv", f"{saga}/Season 01/S01E01.sc.ass",
+        f"{saga}/Season 01/S01E01.mkv", f"{saga}/Season 01/S01E01.zh-Hans.ass",
         f"{saga}/Season 01/S01E02-E03.mkv", f"{saga}/Season 00/S00E04.mkv",
         f"movies/{film}/{film}.mkv"])
 
@@ -133,7 +134,7 @@ def test_existing_folder_with_same_tmdb_id_is_reused(self):
 Also `test_invalid_plans_are_refused`: a `subTest` table where each case raises `OrganizeError` naming the bad field. Cases: malformed JSON, unknown key, missing `tmdb_id`, `kind` of `music`, `download` of `../x`, `source` of `../x` or `/etc/x`, `suffix` of `/x`, a series file without `season`, a film file with `season`, a title that is empty once cleaned, and `episode_end` not above `episode`.
 
 - [ ] **Step 3: Run** `python3 -I tests/organize_downloads_test.py`. Expected: FAIL, `organize.py` not found.
-- [ ] **Step 4: Implement the interfaces.** Season and episode numbers pad to at least two digits. Extensions are lowercased. `suffix` must match `(\.[A-Za-z0-9-]+)*`. Match existing folders on the literal text `[tmdbid-<id>]`, not a glob, because brackets are glob syntax.
+- [ ] **Step 4: Implement the interfaces.** Season and episode numbers pad to at least two digits. Extensions are lowercased. `suffix` must match `(\.[A-Za-z0-9-]+)*`. In library names, write the suffix parts `sc` and `chs` as `zh-Hans`, and `tc` and `cht` as `zh-Hant`. Match existing folders on the literal text `[tmdbid-<id>]`, not a glob, because brackets are glob syntax.
 - [ ] **Step 5: Run the test file again.** Expected: `OK`. Then `./run-tests.sh`: 8 passed.
 - [ ] **Step 6: Commit** `feat: turn download plans into Jellyfin names`.
 
@@ -189,14 +190,16 @@ def test_unreachable_rtorrent_stops(self):
 | two videos in the plan for one episode | `twice` |
 | same TMDB ID already under `shows`, plan says `anime` | `already in shows` |
 | a video, subtitle or `.mka` neither planned nor skipped | `not in the plan` |
+| a symlinked folder not skipped | `not in the plan` |
+| a folder that cannot be read and is not skipped | `cannot read the folder` |
 | a source both planned and skipped | `both` |
 | a name component over 255 bytes, using Chinese characters | `too long` |
 | source and library on different filesystems (use `/dev/shm`, skip if it is the same device) | `same disk` |
 
 - [ ] **Step 3: Run the test file.** Expected: the new tests fail, `read_torrents` not defined.
 - [ ] **Step 4: Implement.** Call `d.multicall2("", "main", "d.complete=", "d.is_multi_file=", "d.directory=", "d.name=")` over SCGI with a 20-second timeout. The path is `d.directory` for multi-file torrents, otherwise `d.directory/d.name`. Compare resolved paths, since the home folder may itself be a symlink. Extensions that must be accounted for:
-  - video: `mkv mp4 m4v avi mov ts m2ts webm wmv`
-  - subtitle: `ass ssa srt vtt sub idx sup`
+  - video: `mkv mp4 m4v avi mov ts m2ts webm wmv 3gp asf divx f4v flv iso m2t m2v mk3d mpe mpeg mpg mts ogm ogv rm rmvb vob`
+  - subtitle: `ass ssa srt vtt sub idx sup mks smi sami`
   - audio: `mka`
 - [ ] **Step 5: Run the test file, then `./run-tests.sh`.** Expected: `OK`, 8 passed.
 - [ ] **Step 6: Commit** `feat: check plans against rtorrent and the library`.
@@ -217,7 +220,7 @@ LinkRecord(source: str, destination: str, inode: int)
 def review_code(plan: Plan, links: list[Link]) -> str        # first 8 hex digits of a SHA-256
 def apply_plan(plan: Plan, config: Config, code: str) -> Batch
 def load_batches(config: Config) -> list[Batch]              # oldest first
-def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str]]   # (removed, kept with reason)
+def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str], list[str]]   # (removed, kept with reason, missing)
 ```
 
 Batches are JSON files at `state/batches/<id>.json`, with ids like `20261227-093000` (add `-2` on a collision). `status` is `applying`, `applied` or `undone`. Write the record as `applying` before the first link, so a killed run can still be undone. `review_code` covers the whole plan plus every resolved source and destination.
@@ -251,7 +254,7 @@ And these, each asserting on real files:
   - `test_undo_unknown_or_undone_batch_is_refused`.
 
 - [ ] **Step 2: Run the test file.** Expected: the new tests fail, `review_code` not defined.
-- [ ] **Step 3: Implement.** `apply_plan` checks the code first, then `check_plan`. Use `os.link`, which refuses an existing destination by itself. Roll back on `BaseException`, so Ctrl-C is covered, then re-raise. Undo removes a file only if its inode matches the record and its link count is above 1. It removes `created_dirs` deepest first, leaving any that are not empty.
+- [ ] **Step 3: Implement.** `apply_plan` checks the code first, then `check_plan`. Use `os.link`, which refuses an existing destination by itself. Roll back on `BaseException`, so Ctrl-C is covered, then re-raise. Rollback follows undo's rules: it keeps a link that has become the last copy, and then leaves the record as `applying` for undo. Undo removes a file only if its inode matches the record and its link count is above 1. It removes `created_dirs` deepest first, leaving any that are not empty. For a batch that was `applied`, it also returns the files that were not where the batch put them. When a library folder that holds one of the batch's files is missing, it raises before changing anything.
 - [ ] **Step 4: Run the test file, then `./run-tests.sh`.** Expected: `OK`, 8 passed.
 - [ ] **Step 5: Commit** `feat: link approved plans and undo them`.
 
@@ -313,14 +316,14 @@ Command tests call `main(argv, self.config)` with captured output:
 ```python
 class Tmdb:
     def __init__(self, config: Config): ...                   # reads the token
-    def search(self, kind: str, query: str, year: int | None) -> list[dict]
+    def search(self, kind: str, query: str, year: int | None) -> list[dict]   # kind: "tv" | "movie"
     def series(self, tmdb_id: int) -> dict                    # GET /3/tv/{id}
     def season(self, tmdb_id: int, number: int) -> dict       # GET /3/tv/{id}/season/{n}
     def movie(self, tmdb_id: int) -> dict                     # GET /3/movie/{id}
-def check_names(plan: Plan, tmdb: Tmdb) -> list[str]          # problems, empty when names match
+def check_names(plan: Plan, tmdb: Tmdb) -> Iterator[str]      # problems as they are found, none when names match
 ```
 
-Commands: `tmdb search-tv QUERY [--year Y]`, `tmdb search-movie QUERY [--year Y]`, `tmdb series ID`, `tmdb season ID N`, `tmdb movie ID`. Output is one line per result: id, title, original title, year, or episode number, title, air date, minutes. `series` prints each season with its episode count.
+Commands: `tmdb search-tv QUERY [--year Y]`, `tmdb search-movie QUERY [--year Y]`, `tmdb series ID`, `tmdb season ID N`, `tmdb movie ID`. Output is one line per result: id, title, original title, year, or episode number, title, air date, minutes. `series` prints the line of the title, then each season with its episode count.
 
 - [ ] **Step 1: Write the failing tests** against a local `http.server` that serves TMDB-shaped JSON, with `tmdb_url` pointing at it and `log_message` silenced.
   - `test_sends_bearer_token_and_english`: the server saw `Authorization: Bearer test-token` and `language=en-US`.
@@ -352,6 +355,8 @@ anime/Example Saga (2002) [tmdbid-11111]/Season 01/    12 episodes, 24 subtitles
   S01E01.mkv  <-  [Group] Example Saga [01].mkv
   ...
   S01E12.mkv  <-  [Group] Example Saga [12].mkv
+  .zh-Hans.ass  <-  .sc.ass    12 files
+  .zh-Hant.ass  <-  .tc.ass    12 files
 
 movies/Example Saga Afterglow (2006) [tmdbid-22222]/    1 film
   Example Saga Afterglow (2006) [tmdbid-22222].mkv  <-  Afterglow.mkv
@@ -365,7 +370,7 @@ Review code: 1a2b3c4d
 
 With problems, the last line is replaced by `Cannot apply yet:` and one `- ` line per problem, and no code is printed. Questions print as `? ` lines above it. Skipped and other counts are numbers of files, so a skipped folder counts everything inside it.
 
-**Collapsing rule.** Two neighbouring videos belong to one run when the season matches, the episode number rises by 1, the extension matches, and their source names are identical apart from numbers that each rise by exactly 1. Before comparing, drop eight-digit hex tags such as `[8F2C11AA]`, which differ on every file. Runs of three or more collapse to first, `...`, last. A subtitle or audio line prints only if its source name does not start with its video's source name without the extension.
+**Collapsing rule.** Two neighbouring videos belong to one run when the season matches, the episode number rises by 1, the extension matches, and their source names are identical apart from numbers that each rise by exactly 1. The same numbers must rise through the whole run. Before comparing, drop eight-digit hex tags such as `[8F2C11AA]`, which differ on every file. Runs of three or more collapse to first, `...`, last. A subtitle or audio file has no line only when its source name is its video's, without the extension, followed by exactly the planned suffix, and that suffix holds no digit. When the library writes the suffix of such files differently, one line for each pair of endings gives their number, as in the sample. `--full` prints every file instead.
 
 - [ ] **Step 1: Write the failing tests.**
   - `test_review_matches_sample`: the exact text above, with the code computed.
