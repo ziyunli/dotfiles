@@ -1389,9 +1389,12 @@ def _run_search(args: argparse.Namespace, config: Config) -> None:
 
 
 def _run_series(args: argparse.Namespace, config: Config) -> None:
-    seasons = Tmdb(config).series(args.id)["seasons"]
-    _print_results(_result_line(f"season {season['season_number']}",
-                                f"episodes: {season['episode_count']}") for season in seasons)
+    series = Tmdb(config).series(args.id)
+    # The title first, so that a mistyped ID is seen before its numbers are used.
+    _print_results([_title_line("tv", series),
+                    *(_result_line(f"season {season['season_number']}",
+                                   f"episodes: {season['episode_count']}")
+                      for season in series["seasons"])])
 
 
 def _run_season(args: argparse.Namespace, config: Config) -> None:

@@ -2544,9 +2544,12 @@ class TmdbCommandTest(TmdbSandbox):
                                  "error: the search query is not UTF-8: Saga \\udcff\n")
         self.assertEqual(self.asked, [])
 
-    def test_series_prints_each_season_with_its_episode_count(self):
+    def test_series_prints_its_title_then_each_season_with_its_episode_count(self):
+        [found] = self.output_of("tmdb", "search-tv", "Saga")
         self.assertEqual(self.output_of("tmdb", "series", "11111"),
-                         ["season 0  episodes: 4", "season 1  episodes: 3"])
+                         [found, "season 0  episodes: 4", "season 1  episodes: 3"])
+        self.replies["/3/tv/11111"] = {**SERIES_REPLY, "seasons": []}
+        self.assertEqual(self.output_of("tmdb", "series", "11111"), [found])
 
     def test_season_prints_each_episode(self):
         self.replies["/3/tv/11111/season/1"] = season_reply(2)

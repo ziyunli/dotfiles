@@ -31,7 +31,7 @@ One download is one plan, one approval and one batch. A question or a missing ye
 3. **Identify.** Read the download's file list and look the titles up. Follow the judgment rules below.
    - `organize.py tmdb search-tv QUERY [--year Y]`
    - `organize.py tmdb search-movie QUERY [--year Y]`
-   - `organize.py tmdb series ID`: the seasons and their episode counts
+   - `organize.py tmdb series ID`: the title, the seasons and their episode counts
    - `organize.py tmdb season ID N`: the episodes of a season; season 0 holds the specials
    - `organize.py tmdb movie ID`
 4. **Plan.** Write `~/.local/state/organize-downloads/plans/<name>.json` in the format below, one file for each download. `<name>` is short, with only letters, digits and dashes, such as `example-saga`.
