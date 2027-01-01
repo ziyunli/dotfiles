@@ -309,6 +309,20 @@ class NamingTest(Sandbox):
         }.items():
             self.assertEqual(organize.clean_title(raw), clean)
 
+    def test_a_title_never_starts_with_a_dot(self):
+        for raw, clean in {
+            ".example//Saga": "example Saga",
+            "...Example Saga": "Example Saga",
+            ". . Example Saga": "Example Saga",
+            ": .Example": "Example",
+            "Example Saga...": "Example Saga...",
+        }.items():
+            with self.subTest(raw):
+                self.assertEqual(organize.clean_title(raw), clean)
+        links = self.links(**only(SERIES, title=".example//Saga", files=[EPISODE]))
+        self.assertEqual(self.names(links),
+                         ["anime/example Saga (2002) [tmdbid-11111]/Season 01/S01E01.mkv"])
+
     def test_destinations(self):
         saga = "anime/Example Saga (2002) [tmdbid-11111]"
         film = "Example Saga Afterglow (2006) [tmdbid-22222]"

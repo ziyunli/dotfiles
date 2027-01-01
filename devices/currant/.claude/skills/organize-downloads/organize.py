@@ -163,7 +163,9 @@ class Download:
 
 def clean_title(text: str) -> str:
     """The title as it can appear in a library file name."""
-    return " ".join(re.sub(r'[<>:"/\\|?*]', " ", text).split())
+    spaced = " ".join(re.sub(r'[<>:"/\\|?*]', " ", text).split())
+    # Jellyfin 12.4 ignores every path part that starts with a dot.
+    return spaced.lstrip(". ")
 
 
 def _fields(value, where, required, optional=()) -> dict:
