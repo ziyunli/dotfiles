@@ -619,6 +619,10 @@ class CheckSandbox(RtorrentSandbox):
         path.write_bytes(content)
         return path
 
+    def skip_if_root(self):
+        if os.geteuid() == 0:
+            self.skipTest("root is held back by no file permissions")
+
     def check(self, **overrides) -> list[str]:
         return organize.check_plan(organize.load_plan(self.write_plan(**overrides)), self.config)
 
@@ -716,6 +720,48 @@ class CheckDownloadTest(CheckSandbox):
         self.add_download("formats", {file["source"]: b"data" for file in files})
         self.assertEqual(
             self.check(download="formats", skipped=[], **only(SERIES, files=files)), [])
+
+    def skipping(self, *sources) -> list[dict]:
+        """PLAN's skips, and these sources with them."""
+        return [*PLAN["skipped"], {"reason": "extras", "sources": list(sources)}]
+
+    def test_a_symlinked_folder_is_not_in_the_plan_unless_skipped(self):
+        elsewhere = self.home / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "extra.mkv").write_bytes(b"data")
+        (self.saga / "menu/linked").symlink_to(elsewhere)  # in a folder the plan skips
+        self.assertEqual(self.check(), [])
+        for name, target in (("extras", elsewhere), ("again", "SP")):
+            with self.subTest(name):
+                (self.saga / name).symlink_to(target)
+                self.assertEqual(self.check(), [f"not in the plan: {name}/"])
+                self.assertEqual(self.check(skipped=self.skipping(f"{name}/")), [])
+                (self.saga / name).unlink()
+
+    def test_a_link_that_leads_nowhere_and_is_named_like_media_is_not_in_the_plan(self):
+        (self.saga / "extra.MKV").symlink_to("gone")
+        (self.saga / "notes.txt").symlink_to("gone")
+        self.assertEqual(self.check(), ["not in the plan: extra.MKV"])
+        self.assertEqual(self.check(skipped=self.skipping("extra.MKV")), [])
+
+    def test_a_folder_that_cannot_be_read_is_refused_unless_skipped(self):
+        self.skip_if_root()
+        folder = self.saga / "extras"
+        (folder / "more").mkdir(parents=True)
+        (folder / "extra.mkv").write_bytes(b"data")
+        self.addCleanup(folder.chmod, 0o755)
+        # Closed altogether, open to listing only, and open to entering only.
+        for mode in (0o000, 0o444, 0o111):
+            with self.subTest(oct(mode)):
+                folder.chmod(mode)
+                self.assertEqual(self.check(), ["cannot read the folder: extras/"])
+                self.assertEqual(self.check(skipped=self.skipping("extras/")), [])
+
+    def test_a_download_that_cannot_be_read_is_named(self):
+        self.skip_if_root()
+        self.addCleanup(self.saga.chmod, 0o755)
+        self.saga.chmod(0o000)
+        self.assertEqual(self.check()[0], f"cannot read the folder: {PLAN['download']}/")
 
     def test_a_file_both_planned_and_skipped_is_refused(self):
         for skipped in ("SP/特典 01.mkv", "SP/"):
@@ -908,10 +954,6 @@ class ApplySandbox(CheckSandbox):
         """Have action called just before each real event of this kind, as BEFORE describes."""
         BEFORE[event].append(action)
         self.addCleanup(BEFORE[event].clear)
-
-    def skip_if_root(self):
-        if os.geteuid() == 0:
-            self.skipTest("root can write to a read-only folder")
 
     def library_files(self) -> list[str]:
         """Everything in the libraries, folders included, so nothing is left behind unseen."""
@@ -2913,6 +2955,23 @@ class ReviewLayoutTest(ListingSandbox):
             "  not on TMDB: x/",
             "  not on TMDB: pv.mkv",
             "Other files not added: 1"])
+
+    def test_links_that_lead_nowhere_are_counted_and_symlinked_folders_are_not(self):
+        self.add_download("links", {name: b"data" for name in ("a.mkv", "menu/1.mkv")})
+        folder = self.config.downloads / "links"
+        (self.home / "elsewhere").mkdir()
+        for name in ("menu/2.mkv", "extra.mkv"):
+            (folder / name).symlink_to("gone")
+        for name in ("menu/art", "art"):
+            (folder / name).symlink_to(self.home / "elsewhere")
+        review = self.review(True, download="links", **only(SERIES, files=[EPISODE]),
+                             skipped=[{"reason": "menus", "sources": ["menu/"]}])
+        self.assertEqual(review.split("\n\n")[2].splitlines(), [
+            "Skipped (2): 2 menus",
+            "  menus: menu/1.mkv",
+            "  menus: menu/2.mkv",
+            "Other files not added: 1",
+            "  extra.mkv"])
 
     def test_nothing_skipped_or_left_over_is_not_mentioned(self):
         self.add_download("Afterglow.mkv", {"Afterglow.mkv": b"data"})

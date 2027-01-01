@@ -409,12 +409,44 @@ def _is_skipped(source: str, plan: Plan) -> bool:
     return any(_covers(skip, source) for skip in plan.skipped)
 
 
-def _files_in(download: Path) -> list[str]:
-    """Every file of a download, as a plan would name it."""
+def _contents(download: Path) -> tuple[list[str], list[str], list[str]]:
+    """The files of a download, its symlinked folders and the folders that cannot be read.
+
+    Each is named as a plan would name it, a folder with a trailing slash, and each
+    list is in path order.
+    """
     if not download.is_dir():
-        return [download.name]
-    return [path.relative_to(download).as_posix()
-            for path in sorted(download.rglob("*")) if path.is_file()]
+        return [download.name], [], []
+    files, symlinked, unreadable = [], [], []
+
+    def name_of(path: str) -> str:
+        # The download has no name inside itself, so it goes by its own.
+        inside = Path(path).relative_to(download)
+        return inside.as_posix() if inside.parts else download.name
+
+    def cannot_read(folder: str) -> None:
+        unreadable.append(name_of(folder) + "/")
+
+    # os.walk, because rglob passes over a folder it cannot read without a word.
+    walk = os.walk(download, onerror=lambda error: cannot_read(error.filename))
+    for folder, folders, names in walk:
+        # A folder that can be listed but not entered shows its names and nothing more.
+        if not os.access(folder, os.X_OK):
+            cannot_read(folder)
+            folders.clear()
+            continue
+        symlinked += [name_of(path) + "/"
+                      for path in (os.path.join(folder, name) for name in folders)
+                      if os.path.islink(path)]
+        for name in names:
+            path = os.path.join(folder, name)
+            # A link that leads nowhere counts as a file if it is named like media.
+            if os.path.isfile(path) or (os.path.islink(path)
+                                        and Path(name).suffix.lower() in MEDIA_EXTENSIONS):
+                files.append(name_of(path))
+    files, symlinked, unreadable = (sorted(found, key=lambda name: name.split("/"))
+                                    for found in (files, symlinked, unreadable))
+    return files, symlinked, unreadable
 
 
 def _planned_sources(plan: Plan) -> list[str]:
@@ -424,16 +456,22 @@ def _planned_sources(plan: Plan) -> list[str]:
 def _unaccounted(plan: Plan, download: Path) -> list[str]:
     """Files of a download that the plan neither links nor skips."""
     planned = set(_planned_sources(plan))
-    return [name for name in _files_in(download)
-            if name not in planned and not _is_skipped(name, plan)]
+    files, _, _ = _contents(download)
+    return [name for name in files if name not in planned and not _is_skipped(name, plan)]
 
 
 def _coverage_problems(plan: Plan, download: Path) -> list[str]:
-    """Files the plan leaves out, and files it both plans and skips."""
+    """What the plan leaves out or cannot see, and files it both plans and skips."""
+    _, symlinked, unreadable = _contents(download)
+    left_out = [name for name in _unaccounted(plan, download)
+                if Path(name).suffix.lower() in MEDIA_EXTENSIONS]
+    # What is behind a symlinked folder is not looked at, so the folder itself is left out.
+    left_out += [folder for folder in symlinked if not _is_skipped(folder, plan)]
     return ([f"{source} is both planned and skipped"
              for source in _planned_sources(plan) if _is_skipped(source, plan)]
-            + [f"not in the plan: {name}" for name in _unaccounted(plan, download)
-               if Path(name).suffix.lower() in MEDIA_EXTENSIONS])
+            + [f"cannot read the folder: {folder}"
+               for folder in unreadable if not _is_skipped(folder, plan)]
+            + [f"not in the plan: {name}" for name in left_out])
 
 
 def _episodes(file: MediaFile) -> range:
@@ -911,7 +949,8 @@ def _sections(plan: Plan, links: list[Link], config: Config, full: bool) -> list
 def _left_out_lines(plan: Plan, download: Path, full: bool) -> list[str]:
     """What of the download is not added: the files the plan skips, then all the others."""
     skipped = {skip.reason: [] for skip in plan.skipped}  # in plan order, equal reasons merged
-    for name in _files_in(download):
+    files, _, _ = _contents(download)
+    for name in files:
         # A file that is covered twice is counted once, under the first reason.
         skip = next((skip for skip in plan.skipped if _covers(skip, name)), None)
         if skip:
