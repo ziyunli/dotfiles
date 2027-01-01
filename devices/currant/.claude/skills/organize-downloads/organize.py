@@ -1132,10 +1132,11 @@ def apply_plan(plan: Plan, config: Config, code: str) -> Batch:
         return replace(batch, status="applied")
 
 
-def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str]]:
+def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str], list[str]]:
     """Take a batch's links out of the library.
 
-    Returns the files removed, and those kept with the reason for each.
+    Returns the files removed, those kept with the reason for each, and those that
+    were not where the batch put them.
     """
     with _locked(config):
         batch = next((batch for batch in load_batches(config) if batch.id == batch_id), None)
@@ -1143,16 +1144,25 @@ def undo_batch(batch_id: str, config: Config) -> tuple[list[str], list[str]]:
             raise OrganizeError(f"there is no batch {batch_id!r}")
         if batch.status == "undone":
             raise OrganizeError(f"batch {batch_id} is already undone")
-        removed, kept = [], []
+        # A library that is away, on a disk that is not mounted for one, hides its
+        # files without their being gone, so the batch is left for later.
+        for kind, library in config.libraries.items():
+            if not library.is_dir() and any(Path(record.destination).is_relative_to(library)
+                                            for record in batch.links):
+                raise OrganizeError(f"the {kind} library is missing: {library}")
+        removed, kept, missing = [], [], []
         for record in batch.links:
             outcome = _remove_link(record)
             if outcome == REMOVED:
                 removed.append(record.destination)
             elif outcome != GONE:
                 kept.append(f"{record.destination}: {outcome}")
+            # The record of an interrupted run names links that were never made.
+            elif batch.status == "applied":
+                missing.append(record.destination)
         _remove_empty_folders(Path(folder) for folder in batch.created_dirs)
         _save_batch(replace(batch, status="undone"), config)
-        return removed, kept
+        return removed, kept, missing
 
 
 def _ignored_path(config: Config) -> Path:
@@ -1294,10 +1304,14 @@ def _run_apply(args: argparse.Namespace, config: Config) -> None:
 
 
 def _run_undo(args: argparse.Namespace, config: Config) -> None:
-    removed, kept = undo_batch(args.batch, config)
+    removed, kept, missing = undo_batch(args.batch, config)
     print(f"files removed: {len(removed)}")
     for line in kept:
         print(_printable(f"kept {line}"))
+    if missing:
+        print(f"not found, moved or deleted since: {len(missing)}")
+        for path in missing:
+            print(_printable(f"  {path}"))
 
 
 def _run_ignore(args: argparse.Namespace, config: Config) -> None:

@@ -106,7 +106,7 @@ One download is one plan, one approval and one batch. A question or a missing ye
   - A mistake in your plan, such as a file missing from it or a wrong year: correct the plan and review again.
   - An interrupted run: run `organize.py list`, run the undo command it prints for that download, then review again.
   - Anything else, such as a different file already in the library: show what it printed and what is there. The owner changes the library themselves.
-- Run `organize.py undo BATCH` only when the owner asks, or for an interrupted run. `organize.py list --all` shows the latest batch of each organized download. Tell the owner about any `kept` line.
+- Run `organize.py undo BATCH` only when the owner asks, or for an interrupted run. `organize.py list --all` shows the latest batch of each organized download. Tell the owner about any `kept` or `not found` line.
 
 ## Excuses that do not hold
 

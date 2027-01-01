@@ -1074,7 +1074,7 @@ class ApplyTest(ApplySandbox):
         batch = self.apply()
         self.assertEqual((batch.links, batch.created_dirs, batch.status), ((), (), "applied"))
         self.assertEqual(organize.load_batches(self.config)[-1], batch)
-        self.assertEqual(organize.undo_batch(batch.id, self.config), ([], []))
+        self.assertEqual(organize.undo_batch(batch.id, self.config), ([], [], []))
         for link in links:
             self.assertTrue(link.destination.exists())
 
@@ -1197,8 +1197,8 @@ class RollbackTest(ApplySandbox):
         [batch] = organize.load_batches(self.config)
         self.assertEqual(batch.status, "applying")
 
-        removed, kept = organize.undo_batch(batch.id, self.config)
-        self.assertEqual(removed, [])
+        removed, kept, missing = organize.undo_batch(batch.id, self.config)
+        self.assertEqual((removed, missing), ([], []))
         self.assertEqual(kept, [f"{path}: this is the last copy" for path in made])
         for path in made:
             self.assertTrue(path.is_file())
@@ -1300,17 +1300,17 @@ class UndoTest(ApplySandbox):
 
     def test_undo_removes_links_and_empty_folders(self):
         sources = self.downloads_snapshot()
-        removed, kept = self.undo()
+        removed, kept, missing = self.undo()
         self.assertEqual(removed, [str(path) for path in self.destinations])
-        self.assertEqual(kept, [])
+        self.assertEqual((kept, missing), ([], []))
         self.assertEqual(self.library_files(), [])
         self.assertEqual(self.downloads_snapshot(), sources)
         self.assertEqual(self.statuses(), ["undone"])
 
     def test_undo_keeps_last_copy(self):
         shutil.rmtree(self.saga)
-        removed, kept = self.undo()
-        self.assertEqual(removed, [])
+        removed, kept, missing = self.undo()
+        self.assertEqual((removed, missing), ([], []))
         self.assertEqual(len(kept), 5)
         for line, path in zip(kept, self.destinations):
             self.assertIn(str(path), line)
@@ -1322,8 +1322,9 @@ class UndoTest(ApplySandbox):
         replaced = self.destinations[0]
         replaced.unlink()
         replaced.write_bytes(b"a better copy")
-        removed, kept = self.undo()
+        removed, kept, missing = self.undo()
         self.assertEqual(removed, [str(path) for path in self.destinations[1:]])
+        self.assertEqual(missing, [])
         [line] = kept
         self.assertIn(str(replaced), line)
         self.assertIn("changed", line)
@@ -1342,26 +1343,58 @@ class UndoTest(ApplySandbox):
         season = self.destinations[3].parent
         shutil.rmtree(season)
         season.write_bytes(b"not a folder")
-        removed, kept = self.undo()
+        removed, kept, missing = self.undo()
         self.assertEqual(removed, [str(self.destinations[index]) for index in (1, 2, 4)])
         self.assertEqual(kept, [])
+        self.assertEqual(missing, [str(self.destinations[index]) for index in (0, 3)])
         self.assertEqual(season.read_bytes(), b"not a folder")
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_lists_the_files_of_a_renamed_title_folder_as_not_found(self):
+        title = self.home / "watch" / SAGA_FOLDER
+        title.rename(title.with_name("Renamed"))
+        removed, kept, missing = self.undo()
+        self.assertEqual((removed, kept), ([str(self.destinations[4])], []))
+        self.assertEqual(missing, [str(path) for path in self.destinations[:4]])
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_changes_nothing_while_a_library_of_the_batch_is_missing(self):
+        # The film is the batch's last link, so the others come before it is reached.
+        library = self.config.libraries["movies"]
+        library.rename(self.home / "away")
+        for status in ("applied", "applying"):
+            with self.subTest(status):
+                self.set_status(self.batch.id, status)
+                with self.assertRaisesRegex(organize.OrganizeError,
+                                            f"the movies library is missing: {library}"):
+                    self.undo()
+                self.assertEqual(self.statuses(), [status])
+                self.assertTrue(self.destinations[0].is_file())
+        (self.home / "away").rename(library)
+        self.undo()
+        self.assertEqual(self.library_files(), [])
+        self.assertEqual(self.statuses(), ["undone"])
+
+    def test_undo_does_not_need_a_library_the_batch_did_not_use(self):
+        self.config.libraries["shows"].rmdir()
+        self.undo()
         self.assertEqual(self.statuses(), ["undone"])
 
     def test_undo_leaves_a_folder_that_has_become_a_symlink(self):
         title = self.home / "watch" / SAGA_FOLDER
         title.rename(self.home / "moved")
         title.symlink_to(self.home / "moved")
-        removed, kept = self.undo()
-        self.assertEqual((len(removed), kept), (5, []))
+        removed, kept, missing = self.undo()
+        self.assertEqual((len(removed), kept, missing), (5, [], []))
         self.assertTrue(title.is_symlink())
         self.assertEqual(self.statuses(), ["undone"])
 
     def test_interrupted_batch_can_be_undone(self):
         self.set_status(self.batch.id, "applying")
         self.destinations[1].unlink()
-        removed, kept = self.undo()
-        self.assertEqual((len(removed), kept), (4, []))
+        removed, kept, missing = self.undo()
+        # The run may never have made the link that is not there.
+        self.assertEqual((len(removed), kept, missing), (4, [], []))
         self.assertEqual(self.library_files(), [])
         self.assertEqual(self.statuses(), ["undone"])
 
@@ -1680,6 +1713,17 @@ class ApplyCommandTest(CommandSandbox):
             "files removed: 4", f"kept {replaced}: changed since it was linked"])
         self.assertIn("already undone", self.error_of("undo", batch.id))
 
+    def test_undo_lists_the_files_it_did_not_find_after_those_it_kept(self):
+        batch = self.apply()
+        replaced, *gone = [self.home / "watch" / name for name in SAGA_LINKS[:3]]
+        replaced.unlink()
+        replaced.write_bytes(b"a better copy")
+        for path in gone:
+            path.unlink()
+        self.assertEqual(self.output_of("undo", batch.id), [
+            "files removed: 2", f"kept {replaced}: changed since it was linked",
+            "not found, moved or deleted since: 2", *(f"  {path}" for path in gone)])
+
     def test_a_failed_apply_names_the_batch_it_left_behind(self):
         def delete_the_download(destination):
             if destination == self.home / "watch" / SAGA_LINKS[-1]:
@@ -1777,6 +1821,13 @@ class EscapingTest(CommandSandbox):
         self.assertEqual(self.output_of("undo", "20261227-093000")[-1],
                          f"kept {odd.parent}/a\\x1bb.mkv: changed since it was linked")
         self.assertIn(r"c\x1b[2Jd", self.error_of("ignore", "c\x1b[2Jd"))
+
+    def test_files_that_undo_did_not_find_are_escaped(self):
+        odd = self.config.libraries["movies"] / "a\x1bb.mkv"
+        self.write_record("20261227-093000", links=[
+            {"source": "/gone", "destination": str(odd), "inode": 1}])
+        self.assertEqual(self.output_of("undo", "20261227-093000")[-1],
+                         f"  {odd.parent}/a\\x1bb.mkv")
 
     def test_a_filesystem_error_keeps_names_readable(self):
         self.skip_if_root()
