@@ -145,6 +145,8 @@ with_whatbox_device() {
         fail "currant install did not link .zshrc.local"
     [[ "$(readlink "$temp_home/.claude/skills/organize-downloads/SKILL.md")" == "$ROOT_DIR/devices/currant/.claude/skills/organize-downloads/SKILL.md" ]] ||
         fail "currant install did not link the organize-downloads skill"
+    [[ "$(readlink "$temp_home/.claude/skills/organize-downloads/organize.py")" == "$ROOT_DIR/devices/currant/.claude/skills/organize-downloads/organize.py" ]] ||
+        fail "currant install did not link the organize-downloads script"
     [[ -f "$temp_home/.zshrc" && ! -L "$temp_home/.zshrc" ]] ||
         fail "currant install did not seed a real local ~/.zshrc"
     [[ "$(cat "$temp_home/.nvmrc")" == "lts/*" ]] ||
