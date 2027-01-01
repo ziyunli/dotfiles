@@ -185,6 +185,23 @@ cd ~/.dotfiles
 
 Open a new login shell and run `nvm install` from `~` to install the Node version in `~/.nvmrc`. See [Multica MCP](#multica-mcp) for the MCP server, and the [Whatbox wiki](https://whatbox.ca/wiki/Jellyfin) for Jellyfin hosting.
 
+`install.sh` also links the `organize-downloads` skill. Run `/organize-downloads` in Claude Code to add finished downloads in `~/downloads` to the Jellyfin library in `~/watch`. Claude proposes names and shows a review, and hardlinks the files only after you approve it, so the originals keep seeding.
+
+It looks titles up on TMDB with your API Read Access Token (not the shorter API key). Save it from your own terminal. The command asks for the token, so it stays out of the shell history, and leaves the file with mode 600:
+
+```bash
+(printf 'TMDB token: ' && read -rs token && echo && [ -n "$token" ] && install -D -m 600 /dev/null ~/.config/organize-downloads/tmdb-token && printf '%s\n' "$token" > ~/.config/organize-downloads/tmdb-token)
+```
+
+Each approved download is one batch, and `apply` prints the command that undoes it. To undo one later, find its batch id with `list --all`, then pass it to `undo`:
+
+```bash
+python3 -I ~/.claude/skills/organize-downloads/organize.py list --all
+python3 -I ~/.claude/skills/organize-downloads/organize.py undo <batch-id>
+```
+
+Undo takes that batch's files out of the library. It keeps any file that was replaced since, or that is the last copy.
+
 ### Shell shortcuts for coding agents
 
 `freshen` updates the installed coding CLIs and runs Homebrew upgrades without asking for confirmation. Standalone `brew upgrade` keeps its usual behavior.
